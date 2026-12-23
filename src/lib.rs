@@ -5,6 +5,7 @@
 // call every one of them.
 #![allow(dead_code)]
 
+pub mod accounts;
 pub mod config;
 pub mod database;
 pub mod image_cache;

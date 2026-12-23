@@ -2,11 +2,11 @@
 
 use egui::Ui;
 
-use super::app::ImageNestApp;
+use super::app::{AppEvent, ImageNestApp};
 use crate::database::{self, RepositoryInput};
 use crate::security;
 use crate::services;
-use crate::theme as T;
+use crate::theme::{self as T, Icon};
 
 
 impl ImageNestApp {
@@ -95,6 +95,7 @@ impl ImageNestApp {
                 );
             }
         });
+        self.account_card_ui(ui);
         T::card_styled(
             ui,
             22.0,
@@ -287,6 +288,252 @@ impl ImageNestApp {
                     );
                     ui.separator();
                 }
+            }
+        });
+    }
+
+    // ---------- 账号登录 ----------
+
+    fn account_card_ui(&mut self, ui: &mut Ui) {
+        T::card(ui, |ui| {
+            T::section_title(ui, "账号登录", 18.0);
+            T::subtitle(ui,
+                "GitHub 通过设备码在浏览器里用账号密码（+两步验证）授权；Gitee 用账号密码直接换取令牌。登录后该平台的所有仓库都能使用账户令牌，无需逐仓库填 Token。");
+            ui.horizontal_wrapped(|ui| {
+                T::dropdown(
+                    ui,
+                    "登录平台",
+                    &mut self.account_platform,
+                    &[("github", "GitHub"), ("gitee", "Gitee")],
+                    160.0,
+                );
+                if self.account_platform == "github" {
+                    T::field(
+                        ui,
+                        "OAuth App Client ID",
+                        &mut self.gh_client_id,
+                        340.0,
+                        false,
+                        "GitHub Settings → Developer settings → OAuth Apps 创建，无需 secret",
+                    );
+                    if !self.gh_polling
+                        && T::primary_button(ui, &format!("{} 开始登录", Icon::LINK))
+                    {
+                        self.start_github_device_login();
+                    }
+                } else {
+                    T::field(ui, "用户名", &mut self.gitee_username, 180.0, false, "");
+                    T::field_password(
+                        ui,
+                        "密码",
+                        &mut self.gitee_password,
+                        180.0,
+                        "",
+                        &mut self.gitee_password_revealed,
+                    );
+                    T::field(ui, "Client ID", &mut self.gitee_client_id, 180.0, false, "");
+                    T::field(ui, "Client Secret", &mut self.gitee_client_secret, 180.0, false, "");
+                    if T::primary_button(ui, &format!("{} 登录", Icon::LINK)) {
+                        self.start_gitee_password_login();
+                    }
+                }
+            });
+            if !self.gh_device_user_code.is_empty() && self.gh_polling {
+                T::soft_panel(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(T::ORANGE));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "打开 {} 并输入一次性代码：",
+                                    self.gh_device_verification_uri
+                                ))
+                                .size(12.0)
+                                .color(T::TEXT_SECONDARY),
+                            ),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&self.gh_device_user_code)
+                                    .size(16.0)
+                                    .strong()
+                                    .color(T::ORANGE_DARK),
+                            ),
+                        );
+                    });
+                });
+            }
+            if !self.account_status.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.account_status)
+                            .size(12.0)
+                            .color(if self.account_status_failed {
+                                T::state_color("failed")
+                            } else {
+                                T::TEXT_SECONDARY
+                            }),
+                    ),
+                );
+            }
+            let accounts = crate::security::logged_in_accounts();
+            if !accounts.is_empty() {
+                ui.separator();
+                for (platform, login) in accounts {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{} {}",
+                                    if platform == "github" { Icon::GRID } else { Icon::CLOUD },
+                                    login
+                                ))
+                                .size(12.0)
+                                .color(T::TEXT_PRIMARY),
+                            ),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(platform.clone())
+                                    .size(11.0)
+                                    .color(T::TEXT_MUTED),
+                            ),
+                        );
+                        ui.add_space(ui.available_width() - 90.0);
+                        if T::text_button(ui, "退出登录") {
+                            crate::security::delete_account_token(&platform, &login);
+                            crate::security::clear_current_account(&platform);
+                            self.set_status(format!("已退出 {} 账号 {}", platform, login));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    /// GitHub device flow: request a code, show it, then poll in the background.
+    pub fn start_github_device_login(&mut self) {
+        let client_id = self.gh_client_id.trim().to_string();
+        if client_id.is_empty() {
+            self.account_status = "请先填写 GitHub OAuth App 的 Client ID（设备码授权不需要 secret）".to_string();
+            self.account_status_failed = true;
+            return;
+        }
+        if self.gh_polling {
+            return;
+        }
+        self.gh_polling = true;
+        self.gh_device_user_code.clear();
+        self.gh_device_verification_uri.clear();
+        self.save_preferences();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let device = match crate::accounts::github_device_start(&client_id) {
+                Ok(device) => device,
+                Err(error) => {
+                    tx.send(AppEvent::AccountLoginFailed(format!("获取设备码失败：{}", error)));
+                    return;
+                }
+            };
+            let user_code = device.user_code.clone();
+            let verification_uri = device.verification_uri.clone();
+            tx.send(AppEvent::AccountLoginStep(format!(
+                "请在浏览器打开 {} 并输入一次性代码完成授权……",
+                verification_uri
+            )));
+            tx.send(AppEvent::AccountDeviceCode {
+                user_code,
+                verification_uri,
+            });
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(device.expires_in.max(60));
+            let interval = std::time::Duration::from_secs(device.interval.clamp(3, 15));
+            loop {
+                if std::time::Instant::now() >= deadline {
+                    tx.send(AppEvent::AccountLoginFailed("设备码已过期，请重新开始登录".to_string()));
+                    return;
+                }
+                std::thread::sleep(interval);
+                match crate::accounts::github_device_poll(&client_id, &device.device_code) {
+                    Ok(crate::accounts::DevicePoll::Pending) => continue,
+                    Ok(crate::accounts::DevicePoll::Success(token)) => {
+                        match crate::accounts::github_user_login(&token) {
+                            Ok(login) => {
+                                if let Err(error) =
+                                    crate::security::save_account_token("github", &login, &token)
+                                {
+                                    tx.send(AppEvent::AccountLoginFailed(error));
+                                } else {
+                                    crate::security::set_current_account("github", &login);
+                                    tx.send(AppEvent::AccountLoginSuccess {
+                                        platform: "github".to_string(),
+                                        login,
+                                    });
+                                }
+                            }
+                            Err(error) => tx.send(AppEvent::AccountLoginFailed(format!(
+                                "获取账号信息失败：{}",
+                                error
+                            ))),
+                        }
+                        return;
+                    }
+                    Ok(crate::accounts::DevicePoll::Denied) => {
+                        tx.send(AppEvent::AccountLoginFailed("你拒绝了授权".to_string()));
+                        return;
+                    }
+                    Ok(crate::accounts::DevicePoll::Expired) => {
+                        tx.send(AppEvent::AccountLoginFailed("设备码已过期，请重新开始登录".to_string()));
+                        return;
+                    }
+                    Err(error) => {
+                        tx.send(AppEvent::AccountLoginFailed(format!("轮询授权状态失败：{}", error)));
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Gitee OAuth2 password grant: username + password -> token.
+    pub fn start_gitee_password_login(&mut self) {
+        let username = self.gitee_username.trim().to_string();
+        let password = self.gitee_password.clone();
+        let client_id = self.gitee_client_id.trim().to_string();
+        let client_secret = self.gitee_client_secret.trim().to_string();
+        if username.is_empty() || password.is_empty() {
+            self.account_status = "请填写 Gitee 用户名和密码".to_string();
+            self.account_status_failed = true;
+            return;
+        }
+        if client_id.is_empty() || client_secret.is_empty() {
+            self.account_status = "请填写 Gitee 个人授权应用的 Client ID 和 Client Secret".to_string();
+            self.account_status_failed = true;
+            return;
+        }
+        self.save_preferences();
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            tx.send(AppEvent::AccountLoginStep("正在使用账号密码登录 Gitee……".to_string()));
+            match crate::accounts::gitee_password_login(&username, &password, &client_id, &client_secret) {
+                Ok(token) => match crate::accounts::gitee_user_login(&token) {
+                    Ok(login) => {
+                        if let Err(error) = crate::security::save_account_token("gitee", &login, &token) {
+                            tx.send(AppEvent::AccountLoginFailed(error));
+                        } else {
+                            crate::security::set_current_account("gitee", &login);
+                            tx.send(AppEvent::AccountLoginSuccess {
+                                platform: "gitee".to_string(),
+                                login,
+                            });
+                        }
+                    }
+                    Err(error) => tx.send(AppEvent::AccountLoginFailed(format!(
+                        "获取账号信息失败：{}",
+                        error
+                    ))),
+                },
+                Err(error) => tx.send(AppEvent::AccountLoginFailed(error)),
             }
         });
     }

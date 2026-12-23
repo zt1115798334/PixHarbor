@@ -111,6 +111,14 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Enviro
 与原版一致：
 
 1. **仓库配置**：选平台、填 Owner / 仓库名 / 分支（留空自动检测）/ 图片根目录 / 显示名称，粘贴令牌后保存并测试连接。
+
+   **账号登录（可选）**：也可以不逐仓库填令牌，直接登录平台账号——
+   - **GitHub**：填 OAuth App 的 Client ID（Settings → Developer settings → OAuth Apps 创建，设备码授权不需要 secret），
+     点「开始登录」后在浏览器打开提示的网址、输入一次性代码并用账号密码（+两步验证）授权即可。
+     GitHub 已于 2020 年移除 API 的密码直连，设备码是官方为桌面应用提供的账号密码登录方式。
+   - **Gitee**：填用户名、密码与个人授权应用的 Client ID / Client Secret（Gitee 设置 → 安全设置 → 个人授权应用），
+     通过 OAuth2 password 模式直接换取令牌。
+   - 登录后该平台的所有仓库自动使用账户令牌；仓库单独保存的 Token 优先级更高。支持退出登录。
 2. **本地上传**：选择图片或目录，预览确认后用「上传所选图片」/「上传整个目录」；可设置远程子目录、同名策略、提交说明和并发数。
 3. **任务中心**：实时队列、暂停/继续/取消、失败重试（支持单张重试）、历史任务恢复。
 4. **远程图片库**：读取远程图片、搜索/筛选/排序、大图预览、单张与批量下载。
@@ -131,6 +139,9 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Enviro
 - **可靠下载**：先写临时文件再原子替换，中断不会留下半截的最终文件。
 - **TLS**：reqwest 使用 `rustls-tls-native-roots`（操作系统根证书），证书校验保持开启，同时信任公司代理 / Clash / Fiddler 装入系统根证书的 CA。
 - **重试**：429 / 500 / 502 / 503 / 504 与传输层错误按指数退避重试 4 次，4xx 不重试；重试时使用全新连接。
+- **账号登录**：`accounts.rs` 实现 GitHub Device Flow 与 Gitee OAuth2 password grant，
+  令牌同样写入系统凭据库（键 `account:平台:账号名`），当前账号记录在 SQLite `app_settings`；
+  端点可用 `PIXHARBOR_GITHUB_WEB` / `PIXHARBOR_GITEE_WEB` / `PIXHARBOR_GITEE_API` 覆盖（测试用）。
   传输层失败（`error sending request for url`）会在错误信息中带上底层原因（超时 / 代理拒绝 / 连接重置）
   与对应建议，便于区分网络抖动与配置问题。
 - **超时**：连接 15s；普通请求总超时 60s；PUT 上传（含 base64 后的大图）放宽到 900s，

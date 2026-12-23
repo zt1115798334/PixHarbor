@@ -83,6 +83,18 @@ pub enum AppEvent {
         text: String,
         status: String,
     },
+    /// Progress text while an account-login flow runs (device code shown, etc.)
+    AccountLoginStep(String),
+    /// GitHub device flow: show this one-time code and verification URL.
+    AccountDeviceCode {
+        user_code: String,
+        verification_uri: String,
+    },
+    AccountLoginSuccess {
+        platform: String,
+        login: String,
+    },
+    AccountLoginFailed(String),
     LocalThumb {
         generation: u64,
         path: PathBuf,
@@ -165,6 +177,19 @@ pub struct ImageNestApp {
     pub repo_value: String,
     pub form: RepoForm,
     pub confirm_delete_repo: Option<Repository>,
+    // 账号登录 state
+    pub account_platform: String,
+    pub gh_client_id: String,
+    pub gh_device_user_code: String,
+    pub gh_device_verification_uri: String,
+    pub gh_polling: bool,
+    pub gitee_username: String,
+    pub gitee_password: String,
+    pub gitee_password_revealed: bool,
+    pub gitee_client_id: String,
+    pub gitee_client_secret: String,
+    pub account_status: String,
+    pub account_status_failed: bool,
 
     pub local_files: Vec<PathBuf>,
     pub local_mode: String,
@@ -245,6 +270,18 @@ impl ImageNestApp {
                 ..Default::default()
             },
             confirm_delete_repo: None,
+            account_platform: "github".to_string(),
+            gh_client_id: String::new(),
+            gh_device_user_code: String::new(),
+            gh_device_verification_uri: String::new(),
+            gh_polling: false,
+            gitee_username: String::new(),
+            gitee_password: String::new(),
+            gitee_password_revealed: false,
+            gitee_client_id: String::new(),
+            gitee_client_secret: String::new(),
+            account_status: String::new(),
+            account_status_failed: false,
             local_files: Vec::new(),
             local_mode: "files".to_string(),
             local_root: None,
@@ -405,6 +442,18 @@ impl ImageNestApp {
             if let Some(value) = values.get("remote_subpath") {
                 self.remote_subpath = value.clone();
             }
+            if let Some(value) = values.get("gh_oauth_client_id") {
+                self.gh_client_id = value.clone();
+            }
+            if let Some(value) = values.get("gitee_oauth_client_id") {
+                self.gitee_client_id = value.clone();
+            }
+            if let Some(value) = values.get("gitee_oauth_client_secret") {
+                self.gitee_client_secret = value.clone();
+            }
+            if let Some(value) = values.get("gitee_username") {
+                self.gitee_username = value.clone();
+            }
             self.confirm_download_overwrite = self.download_conflict == "overwrite";
             self.confirm_overwrite = self.conflict == "overwrite";
         }
@@ -419,6 +468,10 @@ impl ImageNestApp {
             ("upload_workers", self.upload_workers.clone()),
             ("commit_message", self.commit_message.clone()),
             ("remote_subpath", self.remote_subpath.clone()),
+            ("gh_oauth_client_id", self.gh_client_id.clone()),
+            ("gitee_oauth_client_id", self.gitee_client_id.clone()),
+            ("gitee_oauth_client_secret", self.gitee_client_secret.clone()),
+            ("gitee_username", self.gitee_username.clone()),
         ];
         for (key, value) in pairs {
             if !value.is_empty() {
@@ -547,6 +600,29 @@ impl ImageNestApp {
                     if generation == self.local_generation {
                         self.on_local_thumb(ctx, path, thumbnail, error);
                     }
+                }
+                AppEvent::AccountLoginStep(text) => {
+                    self.account_status = text;
+                    self.account_status_failed = false;
+                }
+                AppEvent::AccountDeviceCode {
+                    user_code,
+                    verification_uri,
+                } => {
+                    self.gh_device_user_code = user_code;
+                    self.gh_device_verification_uri = verification_uri;
+                }
+                AppEvent::AccountLoginSuccess { platform, login } => {
+                    self.gh_polling = false;
+                    self.gitee_password.clear();
+                    self.gitee_password_revealed = false;
+                    self.account_status = format!("{} 账号登录成功：{}（该平台仓库现已可用账户令牌）", platform, login);
+                    self.account_status_failed = false;
+                }
+                AppEvent::AccountLoginFailed(message) => {
+                    self.gh_polling = false;
+                    self.account_status = message;
+                    self.account_status_failed = true;
                 }
                 AppEvent::SyncPreview {
                     rows,
