@@ -9,3 +9,6 @@
 # IDE
 .idea/
 *.iml
+
+# Release artifacts (belong in GitHub Releases, not git)
+*.zip

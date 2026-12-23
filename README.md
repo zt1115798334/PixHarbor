@@ -6,7 +6,9 @@ PixHarbor 是 [GitNest](../../PyCharm/GitNest) 的 **Rust 1:1 复刻版**：一�
 
 视觉层按 `gitnest/theme.py` 逐项复刻：色板（`#FF6900` / `#F4F5F7` / `#FFF1E6` 等）、圆角（卡片 22、控件 12、胶囊 999）、组件工厂（主按钮/次按钮/文字按钮/圆形图标按钮/卡片）、侧边 NavigationRail 的橙色指示块、184px 侧栏 + 28px 正文内边距，以及字段标签与控件宽度。
 
-图标使用 `egui_material_icons`（Material Symbols Rounded Filled，与 Flet 的 `ft.Icons.*_ROUNDED` 一一对应），字体内嵌从系统 `msyh.ttc` 提取的 Microsoft YaHei（`assets/MicrosoftYaHei.ttf`），与 Windows 上的 Flet 版保持一致的中文与图标渲染。
+图标使用 `egui_material_icons`（Material Symbols Rounded Filled，与 Flet 的 `ft.Icons.*_ROUNDED` 一一对应），字体内嵌从系统 `msyh.ttc` 提取的 Microsoft YaHei 子集
+（`assets/MicrosoftYaHei.ttf`，覆盖 ASCII、GB2312 全部 7445 个常用汉字与中英文标点，共 7828 字形，6.2 MB），
+与 Windows 上的 Flet 版保持一致的中文与图标渲染。界面之外的生僻汉字（如个别文件名用字）会显示为方框。
 
 ---
 

@@ -49,6 +49,9 @@ keyring = { version = "3", features = ["sync-secret-service", "linux-native"] }
 [profile.release]
 opt-level = 2
 lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"
 
 # Keep image decoding fast even in debug builds (RustRover default).
 [profile.dev.package.image]
