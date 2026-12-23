@@ -3,6 +3,11 @@
 //! Desktop image repository manager for GitHub and Gitee: upload local images,
 //! browse a remote gallery, sync by content hash and keep resumable tasks.
 
+// Hide the console window that Windows otherwise allocates for console
+// subsystem binaries. Kept in debug builds so panic/log output stays visible
+// during development.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use pixharbor::database;
 use pixharbor::ui;
 
