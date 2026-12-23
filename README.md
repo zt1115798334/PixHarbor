@@ -114,7 +114,9 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Enviro
 
    **账号登录（可选）**：也可以不逐仓库填令牌，直接登录平台账号——
    - **GitHub**：填 OAuth App 的 Client ID（Settings → Developer settings → OAuth Apps 创建，设备码授权不需要 secret），
-     点「开始登录」后在浏览器打开提示的网址、输入一次性代码并用账号密码（+两步验证）授权即可。
+     点「开始登录」即可——应用会**自动打开浏览器并预填一次性代码**（同时复制到剪贴板兜底），
+     在网页上用账号密码（+两步验证）登录并点「Authorize」完成授权。若浏览器没有自动打开，
+     可在应用内点「重新打开浏览器」，或手动访问提示的网址。
      GitHub 已于 2020 年移除 API 的密码直连，设备码是官方为桌面应用提供的账号密码登录方式。
    - **Gitee**：填用户名、密码与个人授权应用的 Client ID / Client Secret（Gitee 设置 → 安全设置 → 个人授权应用），
      通过 OAuth2 password 模式直接换取令牌。

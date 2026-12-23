@@ -207,7 +207,18 @@ impl GitProvider for GiteeProvider {
             let status = response.status().as_u16();
             return Err(ProviderError::new(format!("下载失败：HTTP {}", status), Some(status)));
         }
-        Ok((response.bytes().map_err(|e| ProviderError::new(e.to_string(), None))?.to_vec(), sha))
+        Ok((
+            response
+                .bytes()
+                .map_err(|e| {
+                    ProviderError::new(
+                        format!("下载原始文件中断（可能是网络/代理问题）：{}", e),
+                        None,
+                    )
+                })?
+                .to_vec(),
+            sha,
+        ))
     }
 
     fn put_file(

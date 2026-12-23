@@ -64,6 +64,8 @@ impl Icon {
     pub const SEARCH: &'static str = egui_material_icons::icons::ICON_SEARCH;
     pub const SAVE: &'static str = egui_material_icons::icons::ICON_SAVE;
     pub const LINK: &'static str = egui_material_icons::icons::ICON_LINK;
+    pub const OPEN_IN_NEW: &'static str = egui_material_icons::icons::ICON_OPEN_IN_NEW;
+    pub const CONTENT_COPY: &'static str = egui_material_icons::icons::ICON_CONTENT_COPY;
     pub const DELETE: &'static str = egui_material_icons::icons::ICON_DELETE;
     pub const CLOSE: &'static str = egui_material_icons::icons::ICON_CLOSE;
     pub const CHECK: &'static str = egui_material_icons::icons::ICON_CHECK_CIRCLE;

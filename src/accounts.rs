@@ -46,6 +46,55 @@ pub struct DeviceCode {
     pub expires_in: u64,
 }
 
+impl DeviceCode {
+    /// GitHub's device page accepts `?user_code=` and pre-fills the form,
+    /// so the browser lands straight on the confirm step (one-click login).
+    pub fn verification_uri_complete(&self) -> String {
+        let separator = if self.verification_uri.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        format!(
+            "{}{}user_code={}",
+            self.verification_uri, separator, self.user_code
+        )
+    }
+}
+
+/// Open a URL in the system default browser.
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `start` is a cmd builtin; the empty "" quotes the window title so
+        // URLs containing spaces or `&` survive.
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// Start the GitHub device flow: ask for a device + user code pair.
 pub fn github_device_start(client_id: &str) -> Result<DeviceCode, String> {
     let form = [

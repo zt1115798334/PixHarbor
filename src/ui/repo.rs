@@ -344,12 +344,20 @@ impl ImageNestApp {
                         ui.add(egui::Spinner::new().size(16.0).color(T::ORANGE));
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(format!(
-                                    "打开 {} 并输入一次性代码：",
-                                    self.gh_device_verification_uri
-                                ))
+                                egui::RichText::new(
+                                    "等待授权中：已自动打开浏览器并填入一次性代码，登录 GitHub 后点击“Authorize xxx”即可",
+                                )
                                 .size(12.0)
                                 .color(T::TEXT_SECONDARY),
+                            ),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("一次性代码")
+                                    .size(12.0)
+                                    .color(T::TEXT_SECONDARY),
                             ),
                         );
                         ui.add(
@@ -360,6 +368,23 @@ impl ImageNestApp {
                                     .color(T::ORANGE_DARK),
                             ),
                         );
+                        if T::secondary_button(ui, &format!("{} 复制代码", Icon::CONTENT_COPY)) {
+                            ui.ctx().copy_text(self.gh_device_user_code.clone());
+                        }
+                        ui.add_space(8.0);
+                        if T::secondary_button(ui, &format!("{} 重新打开浏览器", Icon::OPEN_IN_NEW)) {
+                            let complete = format!(
+                                "{}?user_code={}",
+                                self.gh_device_verification_uri, self.gh_device_user_code
+                            );
+                            if let Err(error) = crate::accounts::open_in_browser(&complete) {
+                                self.account_status = format!(
+                                    "无法打开浏览器：{}。请手动访问 {}",
+                                    error, complete
+                                );
+                                self.account_status_failed = true;
+                            }
+                        }
                     });
                 });
             }

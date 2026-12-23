@@ -221,3 +221,18 @@ fn gitee_password_grant_rejects_wrong_credentials() {
     assert!(error.contains("用户名或密码错误"), "error: {}", error);
     std::env::remove_var("PIXHARBOR_GITEE_WEB");
 }
+
+#[test]
+fn device_code_builds_prefilled_verification_url() {
+    let device = pixharbor::accounts::DeviceCode {
+        device_code: "DEV".into(),
+        user_code: "ABCD-1234".into(),
+        verification_uri: "https://github.com/login/device".into(),
+        interval: 5,
+        expires_in: 900,
+    };
+    assert_eq!(
+        device.verification_uri_complete(),
+        "https://github.com/login/device?user_code=ABCD-1234"
+    );
+}

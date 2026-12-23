@@ -611,6 +611,19 @@ impl ImageNestApp {
                 } => {
                     self.gh_device_user_code = user_code;
                     self.gh_device_verification_uri = verification_uri;
+                    // 一键登录：自动打开浏览器并预填一次性代码，剪贴板兜底。
+                    let complete = format!(
+                        "{}?user_code={}",
+                        self.gh_device_verification_uri, self.gh_device_user_code
+                    );
+                    ctx.copy_text(self.gh_device_user_code.clone());
+                    if let Err(error) = crate::accounts::open_in_browser(&complete) {
+                        self.account_status = format!(
+                            "已复制一次性代码到剪贴板，但未能自动打开浏览器（{}）。请手动访问 {}",
+                            error, complete
+                        );
+                        self.account_status_failed = true;
+                    }
                 }
                 AppEvent::AccountLoginSuccess { platform, login } => {
                     self.gh_polling = false;

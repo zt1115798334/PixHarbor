@@ -225,18 +225,49 @@ impl GitProvider for GitHubProvider {
             .and_then(Value::as_str)
             .ok_or_else(|| ProviderError::new("GitHub 未返回文件内容或下载地址", None))?
             .to_string();
+        // Large files (>1 MB) come back via the raw download URL; a 29 MP
+        // photo is ~40 MB here, so retry the body download when a proxy cuts
+        // the stream mid-transfer (reqwest surfaces that as a decode error).
         let mut reconnect = || new_client().expect("client creation must succeed");
-        let response = request_with_retry(
-            &mut self.client,
-            &RequestSpec::new(Method::GET, url),
-            &mut reconnect,
-        )
-        .map_err(|e| ProviderError::new(format!("下载失败：{}", e.message), e.status_code))?;
-        if response.status().as_u16() >= 400 {
-            let status = response.status().as_u16();
-            return Err(ProviderError::new(format!("下载失败：HTTP {}", status), Some(status)));
+        let mut last_error: Option<ProviderError> = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500 * attempt));
+                self.client = reconnect();
+            }
+            let response = match request_with_retry(
+                &mut self.client,
+                &RequestSpec::new(Method::GET, url.clone()),
+                &mut reconnect,
+            ) {
+                Ok(response) => response,
+                Err(error) => {
+                    last_error = Some(ProviderError::new(
+                        format!("下载原始文件失败：{}", error.message),
+                        error.status_code,
+                    ));
+                    continue;
+                }
+            };
+            if response.status().as_u16() >= 400 {
+                let status = response.status().as_u16();
+                last_error = Some(ProviderError::new(
+                    format!("下载原始文件失败：HTTP {}", status),
+                    Some(status),
+                ));
+                continue;
+            }
+            match response.bytes() {
+                Ok(bytes) => return Ok((bytes.to_vec(), sha)),
+                Err(error) => {
+                    last_error = Some(ProviderError::new(
+                        format!("下载原始文件中断（可能是网络/代理问题）：{}", error),
+                        None,
+                    ));
+                }
+            }
         }
-        Ok((response.bytes().map_err(|e| ProviderError::new(e.to_string(), None))?.to_vec(), sha))
+        Err(last_error.unwrap_or_else(|| ProviderError::new("下载原始文件失败".to_string(), None)))
     }
 
     fn put_file(
