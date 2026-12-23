@@ -144,6 +144,13 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Enviro
 - **账号登录**：`accounts.rs` 实现 GitHub Device Flow 与 Gitee OAuth2 password grant，
   令牌同样写入系统凭据库（键 `account:平台:账号名`），当前账号记录在 SQLite `app_settings`；
   端点可用 `PIXHARBOR_GITHUB_WEB` / `PIXHARBOR_GITEE_WEB` / `PIXHARBOR_GITEE_API` 覆盖（测试用）。
+- **网络代理**：本地上传页“上传设置”卡片中的“网络代理”栏，填 `http://127.0.0.1:7890` 之类的地址
+  即可覆盖系统代理，修改立即生效；留空跟随系统/环境变量代理。socks5 暂不支持。
+- **运行日志**：`%APPDATA%\PixHarbor\logs\pixharbor.log`（5 MB 自动轮转为 `.log.old`），
+  记录启动、上传结果、重试与登录事件；凭据形状的字符串在写入前自动脱敏。
+  日志级别可用环境变量 `RUST_LOG`（error/warn/info/debug/trace）调整，默认 info。
+- **图片校验**：`validate_image` 按头信息解析 + 结束标记嗅探（与原版 PIL `Image.verify()` 语义一致），
+  拒绝损坏/截断文件；29 MB JPEG 校验约 12 ms，无需全量像素解码。
   传输层失败（`error sending request for url`）会在错误信息中带上底层原因（超时 / 代理拒绝 / 连接重置）
   与对应建议，便于区分网络抖动与配置问题。
 - **超时**：连接 15s；普通请求总超时 60s；PUT 上传（含 base64 后的大图）放宽到 900s，

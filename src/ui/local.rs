@@ -326,6 +326,22 @@ impl ImageNestApp {
             if self.conflict == "overwrite" {
                 ui.checkbox(&mut self.confirm_overwrite, "我确认覆盖远程同路径图片");
             }
+            ui.add_space(8.0);
+            let mut proxy = self.proxy_url.clone();
+            T::field(
+                ui,
+                "网络代理（可选）",
+                &mut proxy,
+                300.0,
+                false,
+                "如 http://127.0.0.1:7890，留空跟随系统代理；修改后立即生效",
+            );
+            if proxy != self.proxy_url {
+                self.proxy_url = proxy;
+                let _ = database::set_setting("proxy_url", self.proxy_url.trim());
+                crate::providers::base::set_app_proxy(Some(self.proxy_url.clone()));
+                log::info!("网络代理设置已更新：{}", if self.proxy_url.trim().is_empty() { "跟随系统" } else { self.proxy_url.trim() });
+            }
         });
     }
 

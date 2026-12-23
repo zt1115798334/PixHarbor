@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::error::Error as StdError;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use reqwest::blocking::{Client, Response};
@@ -72,15 +73,44 @@ fn form_encode(form: &[(String, String)]) -> String {
     serializer.finish()
 }
 
+/// Application-level HTTP proxy, set once at startup from the saved settings
+/// and re-applied when the user edits it. Integration tests never set it, so
+/// they stay hermetic against the developer's real settings database. When
+/// unset, reqwest falls back to the standard environment-variable proxies.
+static APP_PROXY: RwLock<Option<String>> = RwLock::new(None);
+
+/// Apply the saved proxy setting (`None` or blank clears it).
+pub fn set_app_proxy(value: Option<String>) {
+    let value = value.filter(|v| !v.trim().is_empty());
+    if let Ok(mut slot) = APP_PROXY.write() {
+        *slot = value;
+    }
+}
+
 pub fn new_client() -> Result<Client, ProviderError> {
-    Client::builder()
+    let mut builder = Client::builder()
         // GitHub rejects requests without a User-Agent with HTTP 403
         // ("Request forbidden by administrative rules"). Python's httpx
         // sends one automatically; reqwest does not, so set it explicitly.
         .user_agent(concat!("pixharbor/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(15))
-        .redirect(Policy::limited(10))
+        .redirect(Policy::limited(10));
+    if let Ok(proxy) = APP_PROXY.read() {
+        if let Some(url) = proxy.as_ref() {
+            let url = url.trim();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(ProviderError::new(
+                    "代理地址无效：需要以 http:// 或 https:// 开头（例如 http://127.0.0.1:7890）",
+                    None,
+                ));
+            }
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|e| ProviderError::new(format!("代理地址无效：{}", e), None))?;
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder
         .build()
         .map_err(|e| ProviderError::new(format!("无法创建 HTTP 客户端：{}", e), None))
 }
@@ -179,6 +209,14 @@ pub fn request_with_retry(
 
         if attempt + 1 < MAX_REQUEST_ATTEMPTS {
             let millis = (500.0 * 2f64.powi(attempt as i32)).min(4000.0) as u64;
+            log::warn!(
+                "请求 {} 失败（{}），{} ms 后重试（第 {}/{} 次）",
+                spec.url,
+                last_error,
+                millis,
+                attempt + 1,
+                MAX_REQUEST_ATTEMPTS - 1
+            );
             std::thread::sleep(Duration::from_millis(millis));
             *client = reconnect();
         }

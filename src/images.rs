@@ -2,7 +2,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use image::{guess_format, load_from_memory, ImageFormat};
+use std::io::Cursor;
+
+use image::{guess_format, ImageFormat, ImageReader};
 use sha2::{Digest, Sha256};
 
 use crate::config::{IMAGE_EXTENSIONS, MAX_IMAGE_BYTES};
@@ -179,11 +181,46 @@ pub fn validate_image(content: &[u8], path: &str) -> Result<(), ImageFileError> 
         )));
     }
 
-    // Full decode acts as `Image.verify()`: it rejects corrupt or truncated
-    // files that a preview may still be able to recover.
+    // Header + structure checks mirror PIL's `Image.verify()` (what the
+    // Python original used): they reject corrupt or truncated files without
+    // paying for a full pixel decode — a 25 MP photo decodes in seconds but
+    // verifies in microseconds.
     if actual != "image/avif" {
-        load_from_memory(content)
-            .map_err(|e| ImageFileError(format!("图片文件损坏或格式无法识别：{}（{}）", Path::new(path).file_name().unwrap_or_default().to_string_lossy(), e)))?;
+        verify_encoded(content)
+            .map_err(|e| ImageFileError(format!("{}（{}）", e.0, Path::new(path).file_name().unwrap_or_default().to_string_lossy())))?;
+    }
+    Ok(())
+}
+
+/// Header-only decode plus per-format end-marker sniffing. Truncation always
+/// removes the file tail, so a missing end marker catches cut-off files the
+/// same way PIL's `verify()` does, at header-parse cost.
+fn verify_encoded(content: &[u8]) -> Result<(), ImageFileError> {
+    // Header parse: rejects garbage that magic-byte sniffing alone might pass.
+    let reader = ImageReader::new(Cursor::new(content))
+        .with_guessed_format()
+        .map_err(|e| ImageFileError(format!("图片文件损坏或格式无法识别：{}", e)))?;
+    let _ = reader
+        .into_dimensions()
+        .map_err(|e| ImageFileError(format!("图片文件损坏或格式无法识别：{}", e)))?;
+    let complete = match content {
+        // JPEG stream ends with the EOI marker FFD9.
+        _ if content.ends_with(&[0xFF, 0xD9]) => true,
+        // PNG ends with the IEND chunk + CRC.
+        _ if content.ends_with(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]) => true,
+        // GIF stream ends with the 0x3B trailer.
+        _ if content.last() == Some(&0x3B) => true,
+        // WebP: RIFF container size at bytes 4..8 must match the actual length.
+        _ if content.len() >= 12 => {
+            u32::from_le_bytes([content[4], content[5], content[6], content[7]])
+                == (content.len() - 8) as u32
+        }
+        // BMP/TIFF carry no end marker; the header check above matches what
+        // PIL verify() effectively does for them.
+        _ => true,
+    };
+    if !complete {
+        return Err(ImageFileError("图片文件不完整或已截断（缺少结束标记）".to_string()));
     }
     Ok(())
 }

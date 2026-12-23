@@ -2723,6 +2723,7 @@ dependencies = [
  "hex",
  "image",
  "keyring",
+ "log",
  "reqwest",
  "rfd",
  "rusqlite",
@@ -2730,6 +2731,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

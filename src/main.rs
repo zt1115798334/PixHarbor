@@ -12,8 +12,10 @@ use pixharbor::database;
 use pixharbor::ui;
 
 fn main() -> eframe::Result<()> {
+    pixharbor::logging::init();
     if let Err(error) = database::initialize() {
         eprintln!("数据库初始化失败：{}", error);
+        log::error!("数据库初始化失败：{}", error);
     }
 
     let options = eframe::NativeOptions {

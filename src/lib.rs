@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod accounts;
+pub mod logging;
 pub mod config;
 pub mod database;
 pub mod image_cache;

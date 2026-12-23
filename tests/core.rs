@@ -57,6 +57,47 @@ fn validate_image_checks_real_format_and_corruption() {
     assert!(validate_image(b"not-an-image", "photo.png").is_err());
 }
 
+fn jpeg_bytes() -> Vec<u8> {
+    let image: RgbImage = ImageBuffer::from_fn(12, 8, |_, _| Rgb([255, 0, 0]));
+    let mut bytes = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .unwrap();
+    bytes
+}
+
+/// Truncated uploads must be rejected at header + end-marker cost, mirroring
+/// PIL's `Image.verify()` semantics from the Python original — without the
+/// full pixel decode that made 25 MP validation take seconds.
+#[test]
+fn validate_image_rejects_truncated_png() {
+    let png = png_bytes();
+    // Cut off the trailing IEND chunk + CRC (12 bytes).
+    let truncated = &png[..png.len() - 12];
+    assert!(validate_image(&png, "photo.png").is_ok());
+    let error = validate_image(truncated, "photo.png").unwrap_err().to_string();
+    assert!(error.contains("不完整"), "error: {}", error);
+}
+
+#[test]
+fn validate_image_rejects_truncated_jpeg() {
+    let jpeg = jpeg_bytes();
+    // Cut off the trailing EOI marker (2 bytes).
+    let truncated = &jpeg[..jpeg.len() - 2];
+    assert!(validate_image(&jpeg, "photo.jpg").is_ok());
+    assert!(validate_image(truncated, "photo.jpg").is_err());
+}
+
+/// The fast path must still catch garbage that passes magic-byte sniffing
+/// but has no valid image structure (previously done by full decode).
+#[test]
+fn validate_image_rejects_structurally_invalid_headers() {
+    // Valid PNG signature but broken chunk data.
+    let mut bad = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0xFF];
+    bad.extend_from_slice(&[0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]);
+    assert!(validate_image(&bad, "photo.png").is_err());
+}
+
 #[test]
 fn cache_key_uses_full_remote_path() {
     assert_ne!(cache_key("images/a/photo.png"), cache_key("images/b/photo.png"));

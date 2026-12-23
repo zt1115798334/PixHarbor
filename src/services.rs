@@ -344,6 +344,11 @@ pub fn upload_paths(
         let finish = |state: &str, message: &str, relative: &str| -> UploadOutcome {
             let current = completed.fetch_add(1, Ordering::SeqCst) + 1;
             notify(current, relative, state, message);
+            match state {
+                "failed" => log::error!("上传失败 {}: {}", relative, message),
+                "queued" => log::debug!("上传排队 {}: {}", relative, message),
+                _ => log::info!("上传 {} {}: {}", relative, state, message),
+            }
             (relative.to_string(), state.to_string(), message.to_string())
         };
 

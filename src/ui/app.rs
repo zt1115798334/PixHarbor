@@ -207,6 +207,7 @@ pub struct ImageNestApp {
     pub commit_message: String,
     pub upload_workers: String,
     pub remote_subpath: String,
+    pub proxy_url: String,
     pub confirm_overwrite: bool,
     pub upload_progress: f32,
     pub upload_progress_visible: bool,
@@ -297,6 +298,7 @@ impl ImageNestApp {
             commit_message: "GitNest image upload".to_string(),
             upload_workers: "3".to_string(),
             remote_subpath: String::new(),
+            proxy_url: String::new(),
             confirm_overwrite: false,
             upload_progress: 0.0,
             upload_progress_visible: false,
@@ -442,6 +444,11 @@ impl ImageNestApp {
             if let Some(value) = values.get("remote_subpath") {
                 self.remote_subpath = value.clone();
             }
+            if let Some(value) = values.get("proxy_url") {
+                self.proxy_url = value.clone();
+            }
+            // Apply the saved proxy before any provider client is created.
+            crate::providers::base::set_app_proxy(Some(self.proxy_url.clone()));
             if let Some(value) = values.get("gh_oauth_client_id") {
                 self.gh_client_id = value.clone();
             }
@@ -468,6 +475,7 @@ impl ImageNestApp {
             ("upload_workers", self.upload_workers.clone()),
             ("commit_message", self.commit_message.clone()),
             ("remote_subpath", self.remote_subpath.clone()),
+            ("proxy_url", self.proxy_url.clone()),
             ("gh_oauth_client_id", self.gh_client_id.clone()),
             ("gitee_oauth_client_id", self.gitee_client_id.clone()),
             ("gitee_oauth_client_secret", self.gitee_client_secret.clone()),
@@ -626,6 +634,7 @@ impl ImageNestApp {
                     }
                 }
                 AppEvent::AccountLoginSuccess { platform, login } => {
+                    log::info!("账号登录成功：{} @ {}", login, platform);
                     self.gh_polling = false;
                     self.gitee_password.clear();
                     self.gitee_password_revealed = false;
@@ -633,6 +642,7 @@ impl ImageNestApp {
                     self.account_status_failed = false;
                 }
                 AppEvent::AccountLoginFailed(message) => {
+                    log::error!("账号登录失败：{}", message);
                     self.gh_polling = false;
                     self.account_status = message;
                     self.account_status_failed = true;

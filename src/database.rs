@@ -335,6 +335,18 @@ pub fn get_settings() -> Result<std::collections::HashMap<String, String>, Strin
     Ok(result)
 }
 
+/// Read a single `app_settings` value. Returns `None` for missing keys and
+/// for databases that are not initialized yet (fresh tests, first run).
+pub fn get_setting(key: &str) -> Option<String> {
+    let db = open().ok()?;
+    db.query_row(
+        "SELECT value FROM app_settings WHERE key = ?1",
+        [key],
+        |row| row.get::<_, String>(0),
+    )
+    .ok()
+}
+
 pub fn set_setting(key: &str, value: &str) -> Result<(), String> {
     let db = open()?;
     db.execute(
