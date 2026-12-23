@@ -151,6 +151,12 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Enviro
   日志级别可用环境变量 `RUST_LOG`（error/warn/info/debug/trace）调整，默认 info。
 - **图片校验**：`validate_image` 按头信息解析 + 结束标记嗅探（与原版 PIL `Image.verify()` 语义一致），
   拒绝损坏/截断文件；29 MB JPEG 校验约 12 ms，无需全量像素解码。
+- **提交方式**：本地上传页“上传设置”可选择“逐张提交”（原版行为，一张图一个 commit，支持断点续传）
+  或“合并为一个提交”（Git Data API：并行创建 Blob → 一个 Tree → 一个 Commit → 更新引用，
+  N 张图只产生 1 个 commit；分支被并发推送时自动从最新 HEAD 重试，已创建的 Blob 复用）。
+- **拖拽导入**：把目录或图片文件直接拖进窗口即可加入上传队列（任务运行中忽略）。
+- **同名冲突提示**：跳过策略下比较 Git Blob SHA——远程同名文件内容相同时提示“内容相同”，
+  不同时提示“内容不同，已保留远程版本”，避免误以为内容一致。
   传输层失败（`error sending request for url`）会在错误信息中带上底层原因（超时 / 代理拒绝 / 连接重置）
   与对应建议，便于区分网络抖动与配置问题。
 - **超时**：连接 15s；普通请求总超时 60s；PUT 上传（含 base64 后的大图）放宽到 900s，

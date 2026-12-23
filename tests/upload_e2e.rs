@@ -419,3 +419,197 @@ fn skip_conflict_on_large_file_never_downloads_the_body() {
     );
     std::env::remove_var("PIXHARBOR_GITHUB_API");
 }
+
+/// Mock emulating GitHub's Git Data API for batch commits:
+/// GET  /git/ref/heads/<branch>       -> {object:{sha}}
+/// GET  /git/commits/<sha>            -> {tree:{sha}}
+/// POST /git/blobs                    -> {sha}          (counts blobs)
+/// POST /git/trees                    -> {sha}          (counts trees)
+/// POST /git/commits                  -> {sha}          (counts commits)
+/// PATCH /git/refs/heads/<branch>     -> 200 or 409 (first `conflicts` times)
+fn spawn_gitdata_mock(conflicts: usize) -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let blobs = Arc::new(AtomicUsize::new(0));
+    let trees = Arc::new(AtomicUsize::new(0));
+    let commits = Arc::new(AtomicUsize::new(0));
+    let ref_conflicts = Arc::new(AtomicUsize::new(0));
+    let (b, t, c, r) = (blobs.clone(), trees.clone(), commits.clone(), ref_conflicts.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let (b, t, c, r) = (b.clone(), t.clone(), c.clone(), r.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    return;
+                }
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    let lower = line.to_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    use std::io::Read;
+                    let _ = reader.read_exact(&mut body);
+                }
+                let body = String::from_utf8_lossy(&body).to_string();
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("");
+                let path = parts
+                    .get(1)
+                    .copied()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+
+                let (status, payload) = if method == "GET" && path.contains("/git/ref/heads/") {
+                    ("200 OK", r#"{"ref":"refs/heads/main","object":{"sha":"head-commit-1","type":"commit"}}"#.to_string())
+                } else if method == "GET" && path.contains("/git/commits/") {
+                    ("200 OK", r#"{"sha":"head-commit-1","tree":{"sha":"base-tree-1"}}"#.to_string())
+                } else if method == "POST" && path.contains("/git/blobs") {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    let n = b.load(Ordering::SeqCst);
+                    ("200 OK", format!(r#"{{"sha":"blob-{n}"}}"#))
+                } else if method == "POST" && path.contains("/git/trees") {
+                    t.fetch_add(1, Ordering::SeqCst);
+                    assert!(body.contains("base-tree-1"), "tree must build on the base: {}", body);
+                    ("200 OK", r#"{"sha":"new-tree-1"}"#.to_string())
+                } else if method == "POST" && path.contains("/git/commits") {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    assert!(body.contains("new-tree-1"), "commit must reference the new tree: {}", body);
+                    assert!(body.contains("head-commit-1"), "commit must have the head as parent: {}", body);
+                    ("200 OK", r#"{"sha":"new-commit-1"}"#.to_string())
+                } else if method == "PATCH" && path.contains("/git/refs/heads/") {
+                    if r.fetch_add(1, Ordering::SeqCst) < conflicts {
+                        ("409 Conflict", r#"{"message":"update is not a fast forward"}"#.to_string())
+                    } else {
+                        ("200 OK", r#"{"object":{"sha":"new-commit-1"}}"#.to_string())
+                    }
+                } else {
+                    ("404 Not Found", r#"{"message":"unexpected endpoint"}"#.to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (format!("http://{}", addr), blobs, trees, commits)
+}
+
+/// Batch upload must produce exactly one tree, one commit and one ref update
+/// for N files — instead of N contents-API commits.
+#[test]
+fn batch_upload_creates_a_single_commit() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, blobs, trees, commits) = spawn_gitdata_mock(0);
+    std::env::set_var("PIXHARBOR_GITHUB_API", &base);
+
+    let root = std::env::temp_dir().join(format!("pixharbor-batch-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let a = root.join("a.png");
+    let b = root.join("b.png");
+    std::fs::write(&a, png_bytes()).unwrap();
+    std::fs::write(&b, png_bytes()).unwrap();
+
+    let repository = RepositoryInput {
+        name: "test".to_string(),
+        platform: "github".to_string(),
+        owner: "acme".to_string(),
+        repo: "pics".to_string(),
+        branch: "main".to_string(),
+        base_path: "images".to_string(),
+    };
+
+    let results = services::upload_paths_batch(
+        &repository,
+        "token",
+        &[a, b],
+        "skip",
+        "msg",
+        "tse",
+        None,
+        None,
+        None,
+        2,
+        None,
+    )
+    .expect("batch upload should succeed");
+
+    assert_eq!(results.len(), 2);
+    for (_, state, message) in &results {
+        assert_eq!(state, "uploaded");
+        assert!(message.contains("合并提交"), "{}", message);
+    }
+    assert_eq!(blobs.load(Ordering::SeqCst), 2, "one blob per file");
+    assert_eq!(trees.load(Ordering::SeqCst), 1, "one tree total");
+    assert_eq!(commits.load(Ordering::SeqCst), 1, "one commit total");
+    std::env::remove_var("PIXHARBOR_GITHUB_API");
+}
+
+/// A concurrent ref move (409) must retry the tree/commit/ref chain from a
+/// fresh head, and blobs must not be recreated.
+#[test]
+fn batch_upload_retries_on_concurrent_ref_conflict() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, blobs, trees, commits) = spawn_gitdata_mock(1);
+    std::env::set_var("PIXHARBOR_GITHUB_API", &base);
+
+    let root = std::env::temp_dir().join(format!("pixharbor-batch-409-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let a = root.join("a.png");
+    std::fs::write(&a, png_bytes()).unwrap();
+
+    let repository = RepositoryInput {
+        name: "test".to_string(),
+        platform: "github".to_string(),
+        owner: "acme".to_string(),
+        repo: "pics".to_string(),
+        branch: "main".to_string(),
+        base_path: "images".to_string(),
+    };
+
+    let results = services::upload_paths_batch(
+        &repository,
+        "token",
+        &[a],
+        "overwrite",
+        "msg",
+        "tse",
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .expect("batch upload should succeed");
+    assert_eq!(results[0].1, "uploaded");
+    assert_eq!(blobs.load(Ordering::SeqCst), 1, "blobs are not recreated on ref conflict");
+    // The tree/commit/ref chain re-runs from a fresh head after the 409, so
+    // two trees/commits/PATCHes were attempted; the orphaned first commit is
+    // an unreferenced git object and harmless.
+    assert_eq!(commits.load(Ordering::SeqCst), 2, "chain retried once after the ref conflict");
+    std::env::remove_var("PIXHARBOR_GITHUB_API");
+}

@@ -294,6 +294,17 @@ pub fn download_all(
     results.into_iter().map(|r| r.expect("every slot must be filled")).collect()
 }
 
+/// Git object sha1 (`blob <len>\\0` + content) — the exact value GitHub and
+/// Gitee report as a file's blob sha, so remote/local content can be compared
+/// without downloading anything.
+fn git_blob_sha(content: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()));
+    hasher.update(content);
+    hex::encode(hasher.finalize())
+}
+
 pub fn upload_paths(
     repository: &RepositoryInput,
     token: &str,
@@ -422,7 +433,12 @@ pub fn upload_paths(
                 };
                 let (exists, existing_sha) = remote_sha.unwrap();
                 if exists && conflict == "skip" {
-                    return Ok(finish("skipped", "远程已存在，按策略跳过", &relative));
+                    let message = if existing_sha.as_deref() == Some(git_blob_sha(&content).as_str()) {
+                        "远程已存在（内容相同），按策略跳过"
+                    } else {
+                        "远程已存在（内容不同，已保留远程版本）；如需替换请改用覆盖策略"
+                    };
+                    return Ok(finish("skipped", message, &relative));
                 }
 
                 let mut target_path = remote_path.clone();
@@ -478,6 +494,282 @@ pub fn upload_paths(
             Err((message, state)) => finish(&state, &message, &relative),
         }
     }))
+}
+
+/// Upload many files as a single commit via the Git Data API
+/// (blob -> tree -> commit -> ref update). Blob creation runs in parallel;
+/// conflict handling mirrors `upload_paths`: skip/rename check the remote SHA
+/// first, overwrite replaces the path in the tree directly. If the branch ref
+/// moved concurrently, the tree/commit/ref chain retries from a fresh head —
+/// already-created blobs are reused.
+#[allow(clippy::too_many_arguments)]
+pub fn upload_paths_batch(
+    repository: &RepositoryInput,
+    token: &str,
+    paths: &[PathBuf],
+    conflict: &str,
+    commit_prefix: &str,
+    remote_subpath: &str,
+    relative_to: Option<&Path>,
+    observer: Option<&dyn UploadObserver>,
+    control: Option<&Arc<UploadControl>>,
+    max_workers: usize,
+    expected_files: Option<&HashMap<String, FileSignature>>,
+) -> Result<Vec<UploadOutcome>, String> {
+    if !matches!(conflict, "skip" | "overwrite" | "rename") {
+        return Err("未知的上传冲突策略".to_string());
+    }
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = max_workers.clamp(1, 5);
+    let base = repository.base_path.trim_matches('/');
+    let subpath = remote_subpath.trim().replace('\\', "/");
+    let subpath = subpath.trim_matches('/').to_string();
+    let subpath = if subpath.is_empty() {
+        String::new()
+    } else {
+        safe_remote_path(&subpath).map_err(|e| e.0)?
+    };
+    let remote_root = [base, subpath.as_str()]
+        .iter()
+        .filter(|part| !part.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join("/");
+    let root = relative_to.map(expand_user);
+    let total = paths.len();
+
+    enum BatchItem {
+        /// Blob created; waits for the tree/commit/ref chain.
+        Pending {
+            relative: String,
+            target_path: String,
+            blob_sha: String,
+        },
+        /// Skipped or failed — already reported to the observer.
+        Terminal(UploadOutcome),
+    }
+
+    // ----- Phase 1: validate files, resolve conflicts, create blobs -----
+    let items: Vec<BatchItem> = parallel_map(paths, worker_count, |_, selected| {
+        let file_path = expand_user(selected);
+        let display_path = selected.to_string_lossy().to_string();
+        let mut relative = display_path.clone();
+        let notify = |state: &str, message: &str, relative: &str| {
+            if let Some(observer) = observer {
+                observer.progress(total, total, relative, state, message);
+            }
+        };
+        let finish = |state: &str, message: &str, relative: &str| -> UploadOutcome {
+            notify(state, message, relative);
+            match state {
+                "failed" => log::error!("上传失败 {}: {}", relative, message),
+                _ => log::info!("上传 {} {}: {}", relative, state, message),
+            }
+            (relative.to_string(), state.to_string(), message.to_string())
+        };
+
+        let result = (|| -> Result<(String, String, String), (String, String)> {
+            relative = match &root {
+                Some(root) => file_path
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| {
+                        file_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string()
+                    }),
+                None => file_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+            };
+            if let Some(control) = control {
+                if !control.checkpoint() {
+                    return Err(("任务取消，等待下次继续".to_string(), "queued".to_string()));
+                }
+            }
+            if let Some(expected) = expected_files
+                .and_then(|map| map.get(&file_path.to_string_lossy().to_string()))
+            {
+                let metadata =
+                    std::fs::metadata(&file_path).map_err(|e| (e.to_string(), "failed".to_string()))?;
+                let mtime = metadata.modified().map_or(0, |t| {
+                    t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+                });
+                if metadata.len() != expected.size || mtime != expected.mtime_ns {
+                    return Err((
+                        "文件自加入上传队列后已发生变化，请重新选择文件再上传".to_string(),
+                        "failed".to_string(),
+                    ));
+                }
+            }
+            let content = std::fs::read(&file_path).map_err(|e| (e.to_string(), "failed".to_string()))?;
+            if let Err(error) = validate_image(&content, &relative) {
+                return Err((error.0, "failed".to_string()));
+            }
+            let remote_path = if remote_root.is_empty() {
+                safe_remote_path(&relative).map_err(|e| (e.0, "failed".to_string()))?
+            } else {
+                safe_remote_path(&format!("{}/{}", remote_root, relative))
+                    .map_err(|e| (e.0, "failed".to_string()))?
+            };
+            let mut provider =
+                create_provider(repository, token).map_err(|e| (e.message, "failed".to_string()))?;
+            let remote_sha = match provider.get_file_sha(&remote_path) {
+                Ok(sha) => sha,
+                Err(ProviderError { status_code: Some(404), .. }) => None,
+                Err(error) => return Err((error.message, "failed".to_string())),
+            };
+            if conflict == "skip" && remote_sha.is_some() {
+                let message = if remote_sha.as_deref() == Some(git_blob_sha(&content).as_str()) {
+                    "远程已存在（内容相同），按策略跳过"
+                } else {
+                    "远程已存在（内容不同，已保留远程版本）；如需替换请改用覆盖策略"
+                };
+                return Err((message.to_string(), "skipped".to_string()));
+            }
+            let mut target_path = remote_path.clone();
+            if conflict == "rename" && remote_sha.is_some() {
+                let path = Path::new(&relative);
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let candidate = if extension.is_empty() {
+                    format!("{}_{}", stem, &sha256_bytes(&content)[..8])
+                } else {
+                    format!("{}_{}.{}", stem, &sha256_bytes(&content)[..8], extension)
+                };
+                let renamed = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        parent.join(&candidate).to_string_lossy().replace('\\', "/")
+                    }
+                    _ => candidate,
+                };
+                target_path = if remote_root.is_empty() {
+                    safe_remote_path(&renamed).map_err(|e| (e.0, "failed".to_string()))?
+                } else {
+                    safe_remote_path(&format!("{}/{}", remote_root, renamed))
+                        .map_err(|e| (e.0, "failed".to_string()))?
+                };
+                match provider.get_file_sha(&target_path) {
+                    Ok(_) => {
+                        return Err((
+                            format!("重命名目标已存在：{}", target_path),
+                            "skipped".to_string(),
+                        ))
+                    }
+                    Err(ProviderError { status_code: Some(404), .. }) => {}
+                    Err(error) => return Err((error.message, "failed".to_string())),
+                }
+            }
+            notify("uploading", "正在创建 Blob（合并提交）", &relative);
+            let blob_sha = provider
+                .create_blob(&content)
+                .map_err(|e| (e.message, "failed".to_string()))?;
+            Ok((relative.clone(), target_path, blob_sha))
+        })();
+
+        match result {
+            Ok((relative, target_path, blob_sha)) => {
+                BatchItem::Pending { relative, target_path, blob_sha }
+            }
+            Err((message, state)) => BatchItem::Terminal(finish(&state, &message, &relative)),
+        }
+    });
+
+    let mut outcomes: Vec<UploadOutcome> = Vec::new();
+    let mut pending: Vec<(String, String, String)> = Vec::new(); // (relative, path, blob)
+    for item in items {
+        match item {
+            BatchItem::Pending { relative, target_path, blob_sha } => {
+                pending.push((relative, target_path, blob_sha))
+            }
+            BatchItem::Terminal(outcome) => outcomes.push(outcome),
+        }
+    }
+
+    // ----- Phase 2: tree -> commit -> ref (retry on concurrent ref moves) -----
+    if !pending.is_empty() {
+        let checkpoint_ok = control.map_or(true, |control| control.checkpoint());
+        if !checkpoint_ok {
+            for (relative, _, _) in &pending {
+                let outcome = ("任务取消，等待下次继续".to_string(), "queued".to_string());
+                let current = total;
+                if let Some(observer) = observer {
+                    observer.progress(current, total, relative, &outcome.1, &outcome.0);
+                }
+                log::debug!("上传排队 {}: {}", relative, outcome.0);
+                outcomes.push((relative.clone(), outcome.1, outcome.0));
+            }
+            return Ok(outcomes);
+        }
+        let mut provider = create_provider(repository, token)
+            .map_err(|e| e.message)?;
+        let branch = repository.branch.trim().to_string();
+        let message = format!("{}: {} 张图片（合并提交）", commit_prefix, pending.len());
+        let mut committed = false;
+        let mut last_error = String::from("远程分支持续发生提交冲突，请稍后重试");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(400 * attempt));
+            }
+            let chain = (|| -> Result<String, ProviderError> {
+                let (_, base_tree) = provider.get_branch_head(&branch)?;
+                let entries: Vec<(String, String)> = pending
+                    .iter()
+                    .map(|(_, path, blob)| (path.clone(), blob.clone()))
+                    .collect();
+                let tree = provider.create_tree(&base_tree, &entries)?;
+                let parent = provider
+                    .get_branch_head(&branch)
+                    .map(|(commit, _)| commit)?; // fresh parent right before commit
+                let commit = provider.create_commit(&tree, &parent, &message)?;
+                provider.update_ref(&branch, &commit)?;
+                Ok(commit)
+            })();
+            match chain {
+                Ok(commit) => {
+                    log::info!("合并提交成功：{}（{} 张图片）", commit, pending.len());
+                    committed = true;
+                    break;
+                }
+                Err(ProviderError { status_code: Some(status), message: error })
+                    if status == 409 || status == 422 =>
+                {
+                    log::warn!("分支引用并发冲突（HTTP {}），第 {} 次重试", status, attempt + 1);
+                    last_error = error;
+                }
+                Err(error) => {
+                    last_error = error.message;
+                    break;
+                }
+            }
+        }
+
+        let summary = if committed {
+            format!("已合并提交 {} 张图片（1 个 commit）", pending.len())
+        } else {
+            last_error
+        };
+        for (relative, _, _) in &pending {
+            let state = if committed { "uploaded" } else { "failed" };
+            if let Some(observer) = observer {
+                observer.progress(total, total, relative, state, &summary);
+            }
+            if committed {
+                log::info!("上传 {} {}: {}", relative, state, summary);
+            } else {
+                log::error!("上传失败 {}: {}", relative, summary);
+            }
+            outcomes.push((relative.clone(), state.to_string(), summary.clone()));
+        }
+    }
+
+    Ok(outcomes)
 }
 
 pub fn upload_folder(

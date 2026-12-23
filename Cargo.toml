@@ -31,6 +31,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 # Encoding / hashing
 base64 = "0.22"
 sha2 = "0.10"
+sha1 = "0.10"
 hex = "0.4"
 
 # Image validation and thumbnails

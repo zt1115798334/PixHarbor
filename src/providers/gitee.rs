@@ -171,6 +171,166 @@ impl GitProvider for GiteeProvider {
         }
     }
 
+    fn get_branch_head(&mut self, branch: &str) -> Result<(String, String), ProviderError> {
+        self.ensure_branch()?;
+        // Gitee has no /git/ref endpoint; /branches/{ref} returns the head
+        // commit with its tree nested under commit.commit.tree.
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::GET,
+                    format!(
+                        "{}/repos/{}/{}/branches/{}",
+                        &api(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false),
+                        py_quote(branch, true)
+                    ),
+                );
+                spec.query.push(("ref", branch.to_string()));
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 Gitee 分支响应失败：{}", e), None))?;
+        let commit_sha = data
+            .pointer("/commit/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("Gitee 未返回分支头提交", None))?
+            .to_string();
+        let tree_sha = data
+            .pointer("/commit/commit/tree/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("Gitee 未返回分支头树对象", None))?
+            .to_string();
+        Ok((commit_sha, tree_sha))
+    }
+
+    fn create_blob(&mut self, content: &[u8]) -> Result<String, ProviderError> {
+        self.ensure_branch()?;
+        let body = serde_json::json!({
+            "content": BASE64.encode(content),
+            "encoding": "base64",
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/blobs",
+                        &api(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 Gitee Blob 响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("Gitee 未返回 Blob sha", None))
+    }
+
+    fn create_tree(
+        &mut self,
+        base_tree: &str,
+        entries: &[(String, String)],
+    ) -> Result<String, ProviderError> {
+        self.ensure_branch()?;
+        let tree: Vec<Value> = entries
+            .iter()
+            .map(|(path, sha)| {
+                serde_json::json!({
+                    "path": path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": sha,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "base_tree": base_tree,
+            "tree": tree,
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/trees",
+                        &api(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 Gitee 树响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("Gitee 未返回树 sha", None))
+    }
+
+    fn create_commit(
+        &mut self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+    ) -> Result<String, ProviderError> {
+        self.ensure_branch()?;
+        let body = serde_json::json!({
+            "message": message,
+            "tree": tree,
+            "parents": [parent],
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/commits",
+                        &api(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 Gitee 提交响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("Gitee 未返回提交 sha", None))
+    }
+
+    fn update_ref(&mut self, branch: &str, commit: &str) -> Result<(), ProviderError> {
+        self.ensure_branch()?;
+        let body = serde_json::json!({
+            "sha": commit,
+            "force": false,
+        });
+        let mut spec = RequestSpec::new(
+            Method::PATCH,
+            format!(
+                "{}/repos/{}/{}/git/refs/heads/{}",
+                &api(),
+                py_quote(&self.owner, false),
+                py_quote(&self.repo, false),
+                py_quote(branch, true)
+            ),
+        );
+        spec.json = Some(body);
+        self.request(spec)?;
+        Ok(())
+    }
+
     fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError> {
         self.ensure_branch()?;
         let mut spec = RequestSpec::new(

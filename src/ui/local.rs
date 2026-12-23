@@ -322,6 +322,16 @@ impl ImageNestApp {
                     ],
                     130.0,
                 );
+                T::dropdown(
+                    ui,
+                    "提交方式",
+                    &mut self.commit_mode,
+                    &[
+                        ("per_file", "逐张提交（原版行为，支持断点续传）"),
+                        ("batch", "合并为一个提交（更快、历史干净）"),
+                    ],
+                    300.0,
+                );
             });
             if self.conflict == "overwrite" {
                 ui.checkbox(&mut self.confirm_overwrite, "我确认覆盖远程同路径图片");
@@ -517,6 +527,7 @@ impl ImageNestApp {
             "commit_message": self.commit_message,
             "remote_subpath": self.remote_subpath,
             "max_workers": self.upload_workers.parse::<usize>().unwrap_or(3),
+            "commit_mode": self.commit_mode,
             "completed": {},
             "file_signatures": signatures,
         });
@@ -661,20 +672,41 @@ impl ImageNestApp {
             .and_then(|value| serde_json::from_value(value).ok())
             .unwrap_or_default();
 
+        let commit_mode = payload
+            .get("commit_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("per_file")
+            .to_string();
         std::thread::spawn(move || {
-            let outcomes = services::upload_paths(
-                &input,
-                &token,
-                &remaining,
-                &conflict,
-                &commit,
-                &subpath,
-                relative_to.as_deref(),
-                Some(&sink),
-                Some(&control),
-                workers,
-                Some(&expected),
-            );
+            let outcomes = if commit_mode == "batch" {
+                services::upload_paths_batch(
+                    &input,
+                    &token,
+                    &remaining,
+                    &conflict,
+                    &commit,
+                    &subpath,
+                    relative_to.as_deref(),
+                    Some(&sink),
+                    Some(&control),
+                    workers,
+                    Some(&expected),
+                )
+            } else {
+                services::upload_paths(
+                    &input,
+                    &token,
+                    &remaining,
+                    &conflict,
+                    &commit,
+                    &subpath,
+                    relative_to.as_deref(),
+                    Some(&sink),
+                    Some(&control),
+                    workers,
+                    Some(&expected),
+                )
+            };
             let mut completed = completed;
             let mut final_payload = payload.clone();
             match outcomes {
@@ -956,6 +988,9 @@ impl ImageNestApp {
         };
         if let Some(value) = payload.get("conflict").and_then(Value::as_str) {
             self.conflict = value.to_string();
+        }
+        if let Some(value) = payload.get("commit_mode").and_then(Value::as_str) {
+            self.commit_mode = value.to_string();
         }
         if let Some(value) = payload.get("remote_subpath").and_then(Value::as_str) {
             self.remote_subpath = value.to_string();

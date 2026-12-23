@@ -3,8 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use egui::Context;
 use serde_json::Value;
@@ -15,11 +15,13 @@ use crate::database::{
 use crate::image_cache::CacheEntry;
 use crate::providers::base::RemoteFile;
 use crate::security;
-use crate::services::{
-    DownloadObserver, UploadControl, UploadOutcome, UploadObserver,
-};
+use crate::services::{UploadControl, UploadOutcome};
 use crate::theme as T;
 use crate::theme::Icon;
+
+// Event types live in their own module now; re-exported for the sibling UI
+// modules that reach them through `super::app::...`.
+pub use crate::ui::events::{AppEvent, EventSink};
 
 pub struct QueueRow {
     pub path: String,
@@ -27,134 +29,6 @@ pub struct QueueRow {
     pub message: String,
 }
 
-#[derive(Debug)]
-pub enum AppEvent {
-    Status(String),
-    RepoRefresh,
-    UploadProgress {
-        index: usize,
-        total: usize,
-        path: String,
-        state: String,
-        message: String,
-    },
-    UploadFinished {
-        task_id: i64,
-        payload: Value,
-        results: Vec<UploadOutcome>,
-        summary: String,
-        status: String,
-    },
-    SingleRetry {
-        path: String,
-        state: String,
-        message: String,
-    },
-    RemoteList {
-        items: Vec<RemoteFile>,
-    },
-    Thumb {
-        path: String,
-        entry: CacheEntry,
-    },
-    RemoteDone {
-        count: usize,
-        failed: usize,
-    },
-    Download {
-        path: String,
-        state: String,
-        message: String,
-        done: usize,
-        total: usize,
-    },
-    DownloadDone {
-        summary: String,
-    },
-    PreviewReady {
-        name: String,
-        path: PathBuf,
-    },
-    PreviewFailed {
-        message: String,
-    },
-    SyncPreview {
-        rows: Vec<crate::services::CompareRow>,
-        text: String,
-        status: String,
-    },
-    /// Progress text while an account-login flow runs (device code shown, etc.)
-    AccountLoginStep(String),
-    /// GitHub device flow: show this one-time code and verification URL.
-    AccountDeviceCode {
-        user_code: String,
-        verification_uri: String,
-    },
-    AccountLoginSuccess {
-        platform: String,
-        login: String,
-    },
-    AccountLoginFailed(String),
-    LocalThumb {
-        generation: u64,
-        path: PathBuf,
-        thumbnail: Option<PathBuf>,
-        error: Option<String>,
-    },
-    LocalBatchDone {
-        generation: u64,
-        shown: usize,
-    },
-    Busy(bool),
-    RefreshTasks,
-}
-
-/// Shared event sink used by background service threads.
-#[derive(Clone)]
-pub struct EventSink(pub Arc<Mutex<Sender<AppEvent>>>);
-
-impl EventSink {
-    pub fn new(sender: Sender<AppEvent>) -> Self {
-        Self(Arc::new(Mutex::new(sender)))
-    }
-
-    pub fn send(&self, event: AppEvent) {
-        let _ = self.0.lock().unwrap().send(event);
-    }
-}
-
-impl UploadObserver for EventSink {
-    fn progress(&self, index: usize, total: usize, path: &str, state: &str, message: &str) {
-        self.send(AppEvent::UploadProgress {
-            index,
-            total,
-            path: path.to_string(),
-            state: state.to_string(),
-            message: message.to_string(),
-        });
-    }
-}
-
-impl DownloadObserver for EventSink {
-    fn progress(&self, path: &str, state: &str, message: &str, done: usize, total: usize) {
-        self.send(AppEvent::Download {
-            path: path.to_string(),
-            state: state.to_string(),
-            message: message.to_string(),
-            done,
-            total,
-        });
-    }
-}
-
-impl crate::services::ThumbObserver for EventSink {
-    fn progress(&self, path: &str, entry: &CacheEntry) {
-        self.send(AppEvent::Thumb {
-            path: path.to_string(),
-            entry: entry.clone(),
-        });
-    }
-}
 
 #[derive(Clone, Debug, Default)]
 pub struct RepoForm {
@@ -208,6 +82,8 @@ pub struct ImageNestApp {
     pub upload_workers: String,
     pub remote_subpath: String,
     pub proxy_url: String,
+    /// Per-file commits (original behavior) or one squashed Git Data commit.
+    pub commit_mode: String,
     pub confirm_overwrite: bool,
     pub upload_progress: f32,
     pub upload_progress_visible: bool,
@@ -299,6 +175,7 @@ impl ImageNestApp {
             upload_workers: "3".to_string(),
             remote_subpath: String::new(),
             proxy_url: String::new(),
+            commit_mode: "per_file".to_string(),
             confirm_overwrite: false,
             upload_progress: 0.0,
             upload_progress_visible: false,
@@ -421,73 +298,6 @@ impl ImageNestApp {
         self.logs = database::logs(300).unwrap_or_default();
     }
 
-    pub fn restore_preferences(&mut self) {
-        if let Ok(values) = database::get_settings() {
-            if let Some(value) = values.get("download_folder") {
-                self.download_folder = value.clone();
-            }
-            if let Some(value) = values.get("download_conflict") {
-                self.download_conflict = value.clone();
-            }
-            if let Some(value) = values.get("download_workers") {
-                self.download_workers = value.clone();
-            }
-            if let Some(value) = values.get("upload_conflict") {
-                self.conflict = value.clone();
-            }
-            if let Some(value) = values.get("upload_workers") {
-                self.upload_workers = value.clone();
-            }
-            if let Some(value) = values.get("commit_message") {
-                self.commit_message = value.clone();
-            }
-            if let Some(value) = values.get("remote_subpath") {
-                self.remote_subpath = value.clone();
-            }
-            if let Some(value) = values.get("proxy_url") {
-                self.proxy_url = value.clone();
-            }
-            // Apply the saved proxy before any provider client is created.
-            crate::providers::base::set_app_proxy(Some(self.proxy_url.clone()));
-            if let Some(value) = values.get("gh_oauth_client_id") {
-                self.gh_client_id = value.clone();
-            }
-            if let Some(value) = values.get("gitee_oauth_client_id") {
-                self.gitee_client_id = value.clone();
-            }
-            if let Some(value) = values.get("gitee_oauth_client_secret") {
-                self.gitee_client_secret = value.clone();
-            }
-            if let Some(value) = values.get("gitee_username") {
-                self.gitee_username = value.clone();
-            }
-            self.confirm_download_overwrite = self.download_conflict == "overwrite";
-            self.confirm_overwrite = self.conflict == "overwrite";
-        }
-    }
-
-    pub fn save_preferences(&mut self) {
-        let pairs = [
-            ("download_folder", self.download_folder.clone()),
-            ("download_conflict", self.download_conflict.clone()),
-            ("download_workers", self.download_workers.clone()),
-            ("upload_conflict", self.conflict.clone()),
-            ("upload_workers", self.upload_workers.clone()),
-            ("commit_message", self.commit_message.clone()),
-            ("remote_subpath", self.remote_subpath.clone()),
-            ("proxy_url", self.proxy_url.clone()),
-            ("gh_oauth_client_id", self.gh_client_id.clone()),
-            ("gitee_oauth_client_id", self.gitee_client_id.clone()),
-            ("gitee_oauth_client_secret", self.gitee_client_secret.clone()),
-            ("gitee_username", self.gitee_username.clone()),
-        ];
-        for (key, value) in pairs {
-            if !value.is_empty() {
-                let _ = database::set_setting(key, &value);
-            }
-        }
-    }
-
     pub fn on_repo_change(&mut self) {
         self.remote_items.clear();
         self.remote_cache.clear();
@@ -545,6 +355,57 @@ impl ImageNestApp {
     }
 
     // ---------- event pump ----------
+
+    /// Drag & drop: a single folder scans recursively, files import directly.
+    /// Ignored while an upload runs so the queue UI stays consistent.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() || self.busy {
+            return;
+        }
+        let mut folders: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for file in &dropped {
+            if let Some(path) = &file.path {
+                if path.is_dir() {
+                    folders.push(path.clone());
+                } else if path.is_file() && crate::images::is_image_path(path) {
+                    files.push(path.clone());
+                }
+            }
+        }
+        if folders.len() == 1 && files.is_empty() && dropped.len() == 1 {
+            let root = folders.remove(0);
+            match crate::images::scan_images(root.as_path()) {
+                Ok(found) if !found.is_empty() => {
+                    self.local_mode = "folder".to_string();
+                    self.local_root = Some(root.clone());
+                    self.local_folder = root.to_string_lossy().to_string();
+                    let count = found.len();
+                    self.set_local_files(found);
+                    self.nav_index = 0;
+                    self.set_status(format!(
+                        "已拖入目录 {}：{} 张图片",
+                        root.to_string_lossy(),
+                        count
+                    ));
+                }
+                _ => self.set_status("拖入的目录中没有找到支持的图片"),
+            }
+        } else if !files.is_empty() {
+            self.local_mode = "files".to_string();
+            self.local_root = None;
+            self.local_folder.clear();
+            let count = files.len();
+            self.set_local_files(files);
+            self.nav_index = 0;
+            self.set_status(format!("已拖入 {} 张图片", count));
+        } else if !folders.is_empty() {
+            self.set_status("一次只支持拖入一个目录");
+        } else {
+            self.set_status("拖入的内容不包含支持的图片文件");
+        }
+    }
 
     pub fn drain_events(&mut self, ctx: &Context) {
         let mut events = Vec::new();
@@ -1101,6 +962,7 @@ impl eframe::App for ImageNestApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         T::configure(ctx);
         self.drain_events(ctx);
+        self.handle_dropped_files(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame {
                 inner_margin: egui::Margin::same(0.0),

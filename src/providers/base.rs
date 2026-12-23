@@ -235,6 +235,37 @@ pub trait GitProvider: Send {
     /// header already carries. A 404 maps to `status_code == Some(404)`
     /// exactly like `get_file`.
     fn get_file_sha(&mut self, path: &str) -> Result<Option<String>, ProviderError>;
+
+    // ----- Git Data API: batch commits (many files, one commit) -----
+
+    /// Branch head as `(commit sha, tree sha)`.
+    fn get_branch_head(&mut self, branch: &str) -> Result<(String, String), ProviderError>;
+
+    /// Create a blob for binary content and return its sha. Blob creation is
+    /// invisible until a commit references it, so failures here surface before
+    /// anything lands in the repository.
+    fn create_blob(&mut self, content: &[u8]) -> Result<String, ProviderError>;
+
+    /// Create a tree on top of `base_tree` from `(path, blob sha)` entries.
+    /// Entries whose paths do not appear here are inherited from the base.
+    fn create_tree(
+        &mut self,
+        base_tree: &str,
+        entries: &[(String, String)],
+    ) -> Result<String, ProviderError>;
+
+    /// Create a commit on `tree` with the single parent, returning its sha.
+    fn create_commit(
+        &mut self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+    ) -> Result<String, ProviderError>;
+
+    /// Fast-forward the branch ref to `commit` (non-forced: a concurrent push
+    /// is rejected so the caller can retry from a fresh head).
+    fn update_ref(&mut self, branch: &str, commit: &str) -> Result<(), ProviderError>;
+
     fn put_file(
         &mut self,
         path: &str,

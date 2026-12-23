@@ -214,6 +214,171 @@ impl GitProvider for GitHubProvider {
         Ok(data.get("sha").and_then(Value::as_str).map(str::to_string))
     }
 
+    fn get_branch_head(&mut self, branch: &str) -> Result<(String, String), ProviderError> {
+        if branch.is_empty() {
+            return Err(ProviderError::new("合并提交需要明确的分支名称", None));
+        }
+        let ref_sha = self
+            .request(RequestSpec::new(
+                Method::GET,
+                format!(
+                    "{}/repos/{}/{}/git/ref/heads/{}",
+                    api_base(),
+                    py_quote(&self.owner, false),
+                    py_quote(&self.repo, false),
+                    py_quote(branch, true)
+                ),
+            ))?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 GitHub 分支响应失败：{}", e), None))?;
+        let commit_sha = ref_sha
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("GitHub 未返回分支头提交", None))?
+            .to_string();
+        let commit = self
+            .request(RequestSpec::new(
+                Method::GET,
+                format!(
+                    "{}/repos/{}/{}/git/commits/{}",
+                    api_base(),
+                    py_quote(&self.owner, false),
+                    py_quote(&self.repo, false),
+                    py_quote(&commit_sha, false)
+                ),
+            ))?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 GitHub 提交响应失败：{}", e), None))?;
+        let tree_sha = commit
+            .pointer("/tree/sha")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ProviderError::new("GitHub 未返回分支头树对象", None))?
+            .to_string();
+        Ok((commit_sha, tree_sha))
+    }
+
+    fn create_blob(&mut self, content: &[u8]) -> Result<String, ProviderError> {
+        let body = serde_json::json!({
+            "content": BASE64.encode(content),
+            "encoding": "base64",
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/blobs",
+                        api_base(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 GitHub Blob 响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("GitHub 未返回 Blob sha", None))
+    }
+
+    fn create_tree(
+        &mut self,
+        base_tree: &str,
+        entries: &[(String, String)],
+    ) -> Result<String, ProviderError> {
+        let tree: Vec<Value> = entries
+            .iter()
+            .map(|(path, sha)| {
+                serde_json::json!({
+                    "path": path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": sha,
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "base_tree": base_tree,
+            "tree": tree,
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/trees",
+                        api_base(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 GitHub 树响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("GitHub 未返回树 sha", None))
+    }
+
+    fn create_commit(
+        &mut self,
+        tree: &str,
+        parent: &str,
+        message: &str,
+    ) -> Result<String, ProviderError> {
+        let body = serde_json::json!({
+            "message": message,
+            "tree": tree,
+            "parents": [parent],
+        });
+        let data = self
+            .request({
+                let mut spec = RequestSpec::new(
+                    Method::POST,
+                    format!(
+                        "{}/repos/{}/{}/git/commits",
+                        api_base(),
+                        py_quote(&self.owner, false),
+                        py_quote(&self.repo, false)
+                    ),
+                );
+                spec.json = Some(body);
+                spec
+            })?
+            .json::<Value>()
+            .map_err(|e| ProviderError::new(format!("解析 GitHub 提交响应失败：{}", e), None))?;
+        data.get("sha")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| ProviderError::new("GitHub 未返回提交 sha", None))
+    }
+
+    fn update_ref(&mut self, branch: &str, commit: &str) -> Result<(), ProviderError> {
+        let body = serde_json::json!({
+            "sha": commit,
+            "force": false,
+        });
+        let mut spec = RequestSpec::new(
+            Method::PATCH,
+            format!(
+                "{}/repos/{}/{}/git/refs/heads/{}",
+                api_base(),
+                py_quote(&self.owner, false),
+                py_quote(&self.repo, false),
+                py_quote(branch, true)
+            ),
+        );
+        spec.json = Some(body);
+        self.request(spec)?;
+        Ok(())
+    }
+
     fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError> {
         let mut spec = RequestSpec::new(
             Method::GET,
