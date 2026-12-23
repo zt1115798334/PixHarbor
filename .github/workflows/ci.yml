@@ -32,9 +32,12 @@ jobs:
         run: |
           echo "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      # Full gnu-triplet toolchain (matches the local setup). The plain
+      # `stable` default would be windows-msvc, whose link.exe cannot link
+      # the MinGW-compiled bundled SQLite (___chkstk_ms / __isnan unresolved).
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-gnu
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -75,9 +78,12 @@ jobs:
         run: |
           echo "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+      # Full gnu-triplet toolchain (matches the local setup). The plain
+      # `stable` default would be windows-msvc, whose link.exe cannot link
+      # the MinGW-compiled bundled SQLite (___chkstk_ms / __isnan unresolved).
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-gnu
 
       - name: Build release binary
         run: cargo build --locked --release
