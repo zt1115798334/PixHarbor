@@ -1,0 +1,11 @@
+/target/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.DS_Store
+.idea/
+.vscode/
+
+# IDE
+.idea/
+*.iml

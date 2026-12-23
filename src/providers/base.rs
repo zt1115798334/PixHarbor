@@ -1,0 +1,237 @@
+//! Shared HTTP plumbing for GitHub and Gitee providers.
+//! Mirrors `gitnest/providers/base.py`.
+
+use std::collections::HashSet;
+use std::error::Error as StdError;
+use std::time::Duration;
+
+use reqwest::blocking::{Client, Response};
+use reqwest::{redirect::Policy, Method};
+use serde_json::Value;
+use url::form_urlencoded::Serializer;
+
+use crate::images::{is_image_path, safe_remote_path};
+
+#[derive(Debug, Clone)]
+pub struct ProviderError {
+    pub message: String,
+    pub status_code: Option<u16>,
+}
+
+impl ProviderError {
+    pub fn new(message: impl Into<String>, status_code: Option<u16>) -> Self {
+        Self {
+            message: message.into(),
+            status_code,
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+#[derive(Debug, Clone)]
+pub struct RemoteFile {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub sha: Option<String>,
+    pub download_url: Option<String>,
+    pub kind: String,
+}
+
+pub const RETRYABLE_STATUSES: [u16; 5] = [429, 500, 502, 503, 504];
+pub const MAX_REQUEST_ATTEMPTS: usize = 4;
+
+/// `urllib.parse.quote` compatible encoding (space becomes %20, not '+').
+pub fn py_quote(input: &str, safe_slash: bool) -> String {
+    let mut out = String::new();
+    for &byte in input.as_bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            || (safe_slash && byte == b'/');
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn form_encode(form: &[(String, String)]) -> String {
+    let mut serializer = Serializer::new(String::new());
+    for (key, value) in form {
+        serializer.append_pair(key, value);
+    }
+    serializer.finish()
+}
+
+pub fn new_client() -> Result<Client, ProviderError> {
+    Client::builder()
+        // GitHub rejects requests without a User-Agent with HTTP 403
+        // ("Request forbidden by administrative rules"). Python's httpx
+        // sends one automatically; reqwest does not, so set it explicitly.
+        .user_agent(concat!("pixharbor/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(Policy::limited(10))
+        .build()
+        .map_err(|e| ProviderError::new(format!("无法创建 HTTP 客户端：{}", e), None))
+}
+
+/// A flat request description keeps the retry loop shared between providers.
+pub struct RequestSpec<'a> {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(&'a str, String)>,
+    pub query: Vec<(&'a str, String)>,
+    pub json: Option<Value>,
+    pub form: Option<Vec<(String, String)>>,
+    /// Per-request timeout override. Uploads of large camera photos through a
+    /// slow proxy need far more than the default 60s, so `put_file` sets this.
+    pub timeout: Option<Duration>,
+}
+
+impl<'a> RequestSpec<'a> {
+    pub fn new(method: Method, url: impl Into<String>) -> Self {
+        Self {
+            method,
+            url: url.into(),
+            headers: Vec::new(),
+            query: Vec::new(),
+            json: None,
+            form: None,
+            timeout: None,
+        }
+    }
+}
+
+/// Flatten a reqwest error into one actionable line, including the underlying
+/// cause (timeout / proxy refused / connection reset) that the top-level
+/// "error sending request for url" message hides.
+fn describe_transport_error(error: &reqwest::Error) -> String {
+    let mut chain = vec![error.to_string()];
+    let mut source: Option<&dyn StdError> = error.source();
+    while let Some(inner) = source {
+        chain.push(inner.to_string());
+        source = inner.source();
+    }
+    let joined = chain.join("；");
+    let hint = if joined.contains("timed out") || joined.contains("timeout") {
+        "请求超时，请检查网络或代理节点是否可用，稍后重试"
+    } else if joined.contains("proxy") {
+        "代理连接失败，请检查代理（Clash 等）是否正在运行"
+    } else if joined.contains("tls") || joined.contains("certificate") {
+        "TLS 握手失败，请检查代理的证书设置"
+    } else {
+        "网络请求失败，请检查网络或代理设置"
+    };
+    format!("{}（{}）", joined, hint)
+}
+
+/// Retry transient upstream/proxy failures with exponential backoff.
+/// 4xx errors are never retried; a fresh client is used after every retry so
+/// stale keep-alive sockets cannot poison the next attempt.
+pub fn request_with_retry(
+    client: &mut Client,
+    spec: &RequestSpec<'_>,
+    reconnect: &mut dyn FnMut() -> Client,
+) -> Result<Response, ProviderError> {
+    let mut last_error = "请求失败".to_string();
+    for attempt in 0..MAX_REQUEST_ATTEMPTS {
+        let mut builder = client.request(spec.method.clone(), &spec.url);
+        if let Some(timeout) = spec.timeout {
+            builder = builder.timeout(timeout);
+        }
+        for (key, value) in &spec.headers {
+            builder = builder.header(*key, value.clone());
+        }
+        for (key, value) in &spec.query {
+            builder = builder.query(&[(*key, value.as_str())]);
+        }
+        if let Some(body) = &spec.json {
+            builder = builder.json(body);
+        }
+        if let Some(form) = &spec.form {
+            builder = builder
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(form_encode(form));
+        }
+
+        match builder.send() {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                if !RETRYABLE_STATUSES.contains(&status) {
+                    return Ok(response);
+                }
+                last_error = format!("HTTP {}", status);
+            }
+            Err(error) => {
+                last_error = describe_transport_error(&error);
+            }
+        }
+
+        if attempt + 1 < MAX_REQUEST_ATTEMPTS {
+            let millis = (500.0 * 2f64.powi(attempt as i32)).min(4000.0) as u64;
+            std::thread::sleep(Duration::from_millis(millis));
+            *client = reconnect();
+        }
+    }
+    Err(ProviderError::new(last_error, None))
+}
+
+pub trait GitProvider: Send {
+    fn list_path(&mut self, path: &str) -> Result<Vec<RemoteFile>, ProviderError>;
+    fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError>;
+    fn put_file(
+        &mut self,
+        path: &str,
+        content: &[u8],
+        message: &str,
+        sha: Option<&str>,
+    ) -> Result<Value, ProviderError>;
+    fn test_connection(&mut self) -> Result<(), ProviderError>;
+    fn reset_connection(&mut self) -> Client {
+        match new_client() {
+            Ok(client) => client,
+            Err(_) => new_client().expect("client creation must succeed"),
+        }
+    }
+
+    /// Walk the repository tree under `base_path` and collect image files.
+    fn list_images(&mut self, base_path: &str) -> Result<Vec<RemoteFile>, ProviderError> {
+        let root = if base_path.trim_matches('/').is_empty() {
+            String::new()
+        } else {
+            safe_remote_path(base_path).map_err(|e| ProviderError::new(e.0, None))?
+        };
+        let mut pending = vec![root.clone()];
+        let mut found: Vec<RemoteFile> = Vec::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            let children = match self.list_path(&current) {
+                Ok(children) => children,
+                Err(error) if error.status_code == Some(404) && current == root => continue,
+                Err(error) => return Err(error),
+            };
+            for item in children {
+                if item.kind == "dir" {
+                    pending.push(item.path);
+                } else if is_image_path(&item.path) {
+                    found.push(item);
+                }
+            }
+        }
+        found.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+        Ok(found)
+    }
+}

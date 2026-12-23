@@ -1,0 +1,136 @@
+# PixHarbor
+
+PixHarbor 是 [GitNest](../../PyCharm/GitNest) 的 **Rust 1:1 复刻版**：一个桌面图片仓库管理工具，把本地图片上传到 GitHub / Gitee 仓库，并把仓库里的图片当作云相册浏览、搜索、预览、下载与同步。它只依赖代码托管平台自带的仓库能力，不需要额外的图床服务。
+
+界面采用与 GitNest 一致的小米 HyperOS 车机风格：橙色主色、大圆角卡片、胶囊按钮和统一的图标体系。技术栈由 Python + Flet 替换为纯 Rust + egui/eframe。
+
+视觉层按 `gitnest/theme.py` 逐项复刻：色板（`#FF6900` / `#F4F5F7` / `#FFF1E6` 等）、圆角（卡片 22、控件 12、胶囊 999）、组件工厂（主按钮/次按钮/文字按钮/圆形图标按钮/卡片）、侧边 NavigationRail 的橙色指示块、184px 侧栏 + 28px 正文内边距，以及字段标签与控件宽度。
+
+图标使用 `egui_material_icons`（Material Symbols Rounded Filled，与 Flet 的 `ft.Icons.*_ROUNDED` 一一对应），字体内嵌从系统 `msyh.ttc` 提取的 Microsoft YaHei（`assets/MicrosoftYaHei.ttf`），与 Windows 上的 Flet 版保持一致的中文与图标渲染。
+
+---
+
+## 一、功能对照（与 GitNest 一致）
+
+| 功能 | GitNest (Python) | PixHarbor (Rust) |
+|---|---|---|
+| 平台 | GitHub / Gitee Contents API | `providers/github.rs` / `providers/gitee.rs` |
+| 凭据 | keyring（系统凭据库） | `security.rs`（keyring crate） |
+| 持久化 | SQLite（仓库 / 日志 / 任务 / 设置） | `database.rs`（rusqlite，WAL） |
+| 图片校验 | Pillow + 扩展名核对 | `images.rs`（image crate + MIME 核对） |
+| 缩略图缓存 | `image_cache.py` | `image_cache.rs`（含截断 JPEG 容错） |
+| 上传 | 有界线程池、断点续传、暂停/继续/取消 | `services.rs::upload_paths`（std 线程池 + `UploadControl`） |
+| 下载 | 原子写入、跳过/重命名/覆盖 | `services.rs::download_one` / `download_all` |
+| 同步 | SHA-256 内容比对 | `services.rs::compare_folders` |
+| 重试 | 429/5xx、连接重置、重建连接 | `providers/base.rs::request_with_retry` |
+| 界面 | Flet 三页 + 四个工作台分区 | `ui/`（egui 三页 + 四个工作台分区） |
+
+工作台分区：**本地上传 / 任务中心 / 远程图片库 / 同步差异**；左侧导航：**图片工作台 / 仓库配置 / 操作记录**。
+
+---
+
+## 二、模块结构
+
+```
+PixHarbor/
+├── Cargo.toml
+├── src/
+│   ├── main.rs              # 入口：初始化数据库、启动 eframe
+│   ├── config.rs            # 常量、数据/缓存目录、100 MB 上限
+│   ├── security.rs          # OS 凭据库读写令牌
+│   ├── database.rs          # SQLite 表与查询
+│   ├── images.rs            # 扩展名/MIME 校验、路径安全、SHA-256、目录扫描
+│   ├── image_cache.rs       # 原图与缩略图缓存、截断 JPEG 容错
+│   ├── providers/
+│   │   ├── base.rs          # 重试、引用计数请求、GitProvider trait
+│   │   ├── github.rs        # GitHub Contents API
+│   │   ├── gitee.rs         # Gitee v5 API
+│   │   └── factory.rs       # 平台工厂
+│   ├── services.rs          # 上传/下载/同步/缩略图/任务控制
+│   ├── theme.rs             # 配色、圆角、组件工厂
+│   └── ui/
+│       ├── app.rs           # 应用状态、导航、事件泵
+│       ├── local.rs         # 本地上传与任务执行
+│       ├── tasks.rs         # 任务中心
+│       ├── remote.rs        # 远程图片库
+│       ├── repo.rs          # 仓库配置与操作记录
+│       └── sync.rs          # 同步差异
+```
+
+后台线程通过 `mpsc` 通道把进度事件送回 UI 线程（对应 Python 版的 `loop.call_soon_threadsafe`），因此网络操作不会阻塞界面。
+
+---
+
+## 三、构建与运行
+
+需要 Rust 1.77+（推荐 rustup 稳定版），Windows 需 MSVC 构建工具。
+
+```powershell
+cd D:\zt\workspace\RustRover\PixHarbor
+cargo build --release
+.\target\release\pixharbor.exe
+```
+
+开发模式与测试：
+
+```powershell
+cargo run
+cargo test
+```
+
+已验证：`cargo build`（零警告）、`cargo test`（18 项测试全部通过，含 2 项对本地模拟
+GitHub Contents API 的端到端上传测试、2 项凭据库往返测试）与 GUI 启动冒烟测试。
+
+API 端点可用环境变量覆盖（GitHub Enterprise / 自托管 Gitee / 测试）：
+`PIXHARBOR_GITHUB_API`、`PIXHARBOR_GITEE_API`。
+
+> 首次构建会下载并编译 eframe / reqwest / rusqlite 等依赖，耗时较长。
+> `keyring` 使用操作系统凭据后端（Windows 凭据管理器 / macOS 钥匙串 / Linux Secret Service）；
+> 在 Linux 无桌面环境的服务器上可能无法保存令牌，此时会给出明确错误提示。
+
+### 在 RustRover 中构建报 `dlltool.exe: program not found`
+
+Windows 上 `windows-gnu` 工具链需要 MSYS2 MinGW 的 `gcc` / `dlltool`。用户 PATH 已配置，
+但若 RustRover 是从“开始菜单/任务栏”启动的，Windows Explorer 可能仍缓存着旧的环境变量，
+导致 IDE 进程看不到 `C:\msys64\mingw64\bin`。用下面的方式从新终端启动即可（无需注销）：
+
+```powershell
+$env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine')
+& 'C:\Program Files\JetBrains\RustRover 2026.3.3\bin\rustrover64.exe'
+```
+
+或者重启资源管理器 / 注销后重新登录。项目内 `.cargo/config.toml` 已显式指定 gcc 路径，
+`dlltool.exe` 及其依赖也已放入 `%USERPROFILE%\.cargo\bin`，可作为额外兜底。
+
+---
+
+## 四、使用流程
+
+与原版一致：
+
+1. **仓库配置**：选平台、填 Owner / 仓库名 / 分支（留空自动检测）/ 图片根目录 / 显示名称，粘贴令牌后保存并测试连接。
+2. **本地上传**：选择图片或目录，预览确认后用「上传所选图片」/「上传整个目录」；可设置远程子目录、同名策略、提交说明和并发数。
+3. **任务中心**：实时队列、暂停/继续/取消、失败重试（支持单张重试）、历史任务恢复。
+4. **远程图片库**：读取远程图片、搜索/筛选/排序、大图预览、单张与批量下载。
+5. **同步差异**：按 SHA-256 比较，勾选「仅本地」上传或「仅远程」下载；内容不同/出错的文件不自动同步。
+6. **操作记录**：查看每次上传/下载的执行结果。
+
+令牌只保存在系统凭据库，不写入数据库、配置或日志。keyring 3.x 的凭据后端是按 feature 开关的，
+`Cargo.toml` 已按平台启用 `windows-native` / `apple-native` / `sync-secret-service`；
+`save_token` 会在写入后立即回读校验，避免“显示保存成功但实际没存进去”。
+凭据键为「平台:用户名/仓库:分支」，修改分支后需重新保存令牌。程序没有远程删除功能，所有覆盖操作都需要显式勾选确认。
+
+---
+
+## 五、安全与实现要点
+
+- **路径安全**：远程子目录与下载目标都禁止绝对路径与 `..` 穿越。
+- **上传校验**：校验扩展名与实际编码格式是否一致、文件完整性、100 MB 上限；加入队列后文件发生变化会被拒绝。
+- **可靠下载**：先写临时文件再原子替换，中断不会留下半截的最终文件。
+- **TLS**：reqwest 使用 `rustls-tls-native-roots`（操作系统根证书），证书校验保持开启，同时信任公司代理 / Clash / Fiddler 装入系统根证书的 CA。
+- **重试**：429 / 500 / 502 / 503 / 504 与传输层错误按指数退避重试 4 次，4xx 不重试；重试时使用全新连接。
+  传输层失败（`error sending request for url`）会在错误信息中带上底层原因（超时 / 代理拒绝 / 连接重置）
+  与对应建议，便于区分网络抖动与配置问题。
+- **超时**：连接 15s；普通请求总超时 60s；PUT 上传（含 base64 后的大图）放宽到 900s，
+  以兼容慢速代理链路。
+- **缩略图**：以完整仓库路径的 SHA-256 / 本地文件的路径+大小+mtime 作为缓存键；保持宽高比缩放（480×360 边界内）、应用 EXIF 方向、透明通道合成到白底；本地卡片用 `BoxFit.COVER` 裁剪显示，远程卡片与预览弹窗用 `BoxFit.CONTAIN`；最多 6 个线程并行生成；轻微截断的 JPEG 会尝试补齐 EOI 后解码，严重截断的给出明确提示。

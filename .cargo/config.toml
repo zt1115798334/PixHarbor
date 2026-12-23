@@ -1,0 +1,6 @@
+# The windows-gnu toolchain needs gcc from MSYS2 MinGW when compiling the C
+# dependencies (ring / SQLite). Point cc-rs at it explicitly so the build does
+# not depend on which PATH the IDE was launched with.
+[env]
+CC_x86_64_pc_windows_gnu = "C:\\msys64\\mingw64\\bin\\gcc.exe"
+CC = "C:\\msys64\\mingw64\\bin\\gcc.exe"

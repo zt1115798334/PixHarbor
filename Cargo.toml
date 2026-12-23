@@ -1,0 +1,59 @@
+[package]
+name = "pixharbor"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop GitHub and Gitee image repository manager (Rust port of GitNest)"
+license = "MIT"
+
+[dependencies]
+# UI — immediate mode, pure Rust, no webview / JS required.
+eframe = "0.29"
+egui = "0.29"
+egui_material_icons = "0.1"
+
+# Serialization / persistence
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+# HTTP — native OS root store keeps verification enabled while trusting
+# locally installed proxy/CA certificates (same role as Python's truststore).
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+url = "2"
+
+# Encoding / hashing
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+
+# Image validation and thumbnails
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
+
+# Platform services
+dirs = "5"
+rfd = "0.14"
+
+# keyring 3.x gates every OS credential store behind a feature flag. Without
+# them `set_password` reports success but nothing is persisted, so saved tokens
+# disappear on the next read. Python's keyring enables the native store by
+# default, so enable the matching one per OS here.
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "linux-native"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+
+# Keep image decoding fast even in debug builds (RustRover default).
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 2
