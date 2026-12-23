@@ -194,6 +194,26 @@ impl GitProvider for GitHubProvider {
             .collect())
     }
 
+    fn get_file_sha(&mut self, path: &str) -> Result<Option<String>, ProviderError> {
+        let mut spec = RequestSpec::new(
+            Method::GET,
+            format!(
+                "{}/repos/{}/{}/contents/{}",
+                api_base(),
+                py_quote(&self.owner, false),
+                py_quote(&self.repo, false),
+                py_quote(path, true)
+            ),
+        );
+        if !self.branch.is_empty() {
+            spec.query.push(("ref", self.branch.clone()));
+        }
+        let data = self.request(spec)?.json::<Value>().map_err(|e| {
+            ProviderError::new(format!("解析 GitHub 文件响应失败：{}", e), None)
+        })?;
+        Ok(data.get("sha").and_then(Value::as_str).map(str::to_string))
+    }
+
     fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError> {
         let mut spec = RequestSpec::new(
             Method::GET,

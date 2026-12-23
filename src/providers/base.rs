@@ -189,6 +189,14 @@ pub fn request_with_retry(
 pub trait GitProvider: Send {
     fn list_path(&mut self, path: &str) -> Result<Vec<RemoteFile>, ProviderError>;
     fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError>;
+
+    /// Return only the remote file's SHA without downloading its bytes.
+    /// Used by the upload conflict checks: for files larger than 1 MB the
+    /// contents API omits `content` and `get_file` would fetch the whole
+    /// raw file via `download_url` just to read the SHA that the JSON
+    /// header already carries. A 404 maps to `status_code == Some(404)`
+    /// exactly like `get_file`.
+    fn get_file_sha(&mut self, path: &str) -> Result<Option<String>, ProviderError>;
     fn put_file(
         &mut self,
         path: &str,

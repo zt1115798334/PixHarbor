@@ -266,3 +266,156 @@ fn upload_reports_skipped_for_existing_remote_file() {
     assert_eq!(puts.load(Ordering::SeqCst), 0, "no commit for a skipped file");
     std::env::remove_var("PIXHARBOR_GITHUB_API");
 }
+
+/// Emulates GitHub's >1 MB contents response: the JSON header carries the SHA
+/// but no base64 `content`, and the raw body lives behind a `download_url`.
+/// The raw endpoint counts hits so tests can assert the SHA-only paths never
+/// pull multi-megabyte bodies through a proxy.
+fn spawn_large_file_mock() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let d = downloads.clone();
+    let base_for_thread = base.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            let d = d.clone();
+            let base = base_for_thread.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).is_err() {
+                    return;
+                }
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    let lower = line.to_lowercase();
+                    if let Some(rest) = lower.strip_prefix("content-length:") {
+                        content_length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; content_length];
+                if content_length > 0 {
+                    use std::io::Read;
+                    let _ = reader.read_exact(&mut body);
+                }
+                let _ = body;
+                let parts: Vec<&str> = request_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("");
+                let path = parts
+                    .get(1)
+                    .copied()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("");
+
+                let (status, payload) = if method == "GET" && path.contains("/contents/") {
+                    (
+                        "200 OK",
+                        format!(
+                            r#"{{"name":"big.jpg","path":"images/tse/big.jpg","sha":"blob-1","size":25000000,"type":"file","content":"","encoding":null,"download_url":"{}/raw/images/tse/big.jpg"}}"#,
+                            base
+                        ),
+                    )
+                } else if method == "GET" && path.starts_with("/raw/") {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    ("200 OK", "RAW-BYTES-THAT-NOBODY-SHOULD-FETCH".to_string())
+                } else {
+                    ("404 Not Found", r#"{"message":"Not Found"}"#.to_string())
+                };
+                let response = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    (base, downloads)
+}
+
+fn large_file_repository() -> RepositoryInput {
+    RepositoryInput {
+        name: "test".to_string(),
+        platform: "github".to_string(),
+        owner: "acme".to_string(),
+        repo: "pics".to_string(),
+        branch: "main".to_string(),
+        base_path: "images".to_string(),
+    }
+}
+
+/// get_file_sha reads the SHA straight from the contents JSON header and must
+/// never follow download_url — that is the whole point of the optimization.
+#[test]
+fn get_file_sha_never_fetches_the_raw_body() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, downloads) = spawn_large_file_mock();
+    std::env::set_var("PIXHARBOR_GITHUB_API", &base);
+
+    let mut provider =
+        pixharbor::providers::create_provider(&large_file_repository(), "token").unwrap();
+    let sha = provider
+        .get_file_sha("images/tse/big.jpg")
+        .expect("sha lookup should succeed");
+    assert_eq!(sha.as_deref(), Some("blob-1"));
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        0,
+        "get_file_sha must not download the raw body"
+    );
+    std::env::remove_var("PIXHARBOR_GITHUB_API");
+}
+
+/// The skip strategy on an existing >1 MB file must be answered from the
+/// contents JSON header alone — no raw-body download, no commit.
+#[test]
+fn skip_conflict_on_large_file_never_downloads_the_body() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (base, downloads) = spawn_large_file_mock();
+    std::env::set_var("PIXHARBOR_GITHUB_API", &base);
+
+    let root = std::env::temp_dir().join(format!("pixharbor-sha-skip-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&root);
+    let a = root.join("big.png");
+    std::fs::write(&a, png_bytes()).unwrap();
+
+    let results = services::upload_paths(
+        &large_file_repository(),
+        "token",
+        &[a],
+        "skip",
+        "msg",
+        "tse",
+        None,
+        None,
+        None,
+        1,
+        None,
+    )
+    .expect("upload_paths should succeed");
+
+    assert_eq!(results[0].1, "skipped");
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        0,
+        "skipping an existing large file must not download its raw body"
+    );
+    std::env::remove_var("PIXHARBOR_GITHUB_API");
+}

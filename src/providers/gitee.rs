@@ -149,6 +149,28 @@ impl GitProvider for GiteeProvider {
             .collect())
     }
 
+    fn get_file_sha(&mut self, path: &str) -> Result<Option<String>, ProviderError> {
+        self.ensure_branch()?;
+        let mut spec = RequestSpec::new(
+            Method::GET,
+            format!(
+                "{}/repos/{}/{}/contents/{}",
+                &api(),
+                py_quote(&self.owner, false),
+                py_quote(&self.repo, false),
+                py_quote(path, true)
+            ),
+        );
+        spec.query.push(("ref", self.branch.clone()));
+        let data = self.request(spec)?.json::<Value>().map_err(|e| {
+            ProviderError::new(format!("解析 Gitee 文件响应失败：{}", e), None)
+        })?;
+        match data.as_object() {
+            Some(data) => Ok(data.get("sha").and_then(Value::as_str).map(str::to_string)),
+            None => Err(ProviderError::new("远程路径不是文件", Some(404))),
+        }
+    }
+
     fn get_file(&mut self, path: &str) -> Result<(Vec<u8>, Option<String>), ProviderError> {
         self.ensure_branch()?;
         let mut spec = RequestSpec::new(

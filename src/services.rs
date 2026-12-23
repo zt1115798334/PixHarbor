@@ -408,8 +408,10 @@ pub fn upload_paths(
                         return Ok(finish("queued", "任务取消，等待下次继续", &relative));
                     }
                 }
-                let remote_sha = match provider.get_file(&remote_path) {
-                    Ok((_, sha)) => Some((true, sha)),
+                // SHA-only check: avoids downloading the full raw body of
+                // large (>1 MB) files just to learn whether they exist.
+                let remote_sha = match provider.get_file_sha(&remote_path) {
+                    Ok(sha) => Some((true, sha)),
                     Err(ProviderError { status_code: Some(404), .. }) => Some((false, None)),
                     Err(error) => return Err((error.message, "failed".to_string())),
                 };
@@ -441,7 +443,7 @@ pub fn upload_paths(
                     } else {
                         safe_remote_path(&format!("{}/{}", remote_root, renamed)).map_err(|e| (e.0, "failed".to_string()))?
                     };
-                    match provider.get_file(&target_path) {
+                    match provider.get_file_sha(&target_path) {
                         Ok(_) => {
                             let message = format!("重命名目标已存在：{}", target_path);
                             return Ok(finish("skipped", &message, &relative));
