@@ -418,7 +418,8 @@ pub(crate) fn json_with_base64(
     out.push(b'{');
     for (index, (key, json_value)) in fields.iter().enumerate() {
         if index > 0 { out.push(b','); }
-        out.extend_from_slice(serde_json::to_string(key).unwrap().as_bytes());
+        let out_key = if *key == "__BASE64__" { base64_field } else { key };
+        out.extend_from_slice(serde_json::to_string(out_key).unwrap().as_bytes());
         out.push(b':');
         if *key == "__BASE64__" {
             out.push(b'"');
@@ -429,6 +430,52 @@ pub(crate) fn json_with_base64(
         }
     }
     out.push(b'}');
-    let _ = base64_field;
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_with_base64;
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+
+    #[test]
+    fn blob_body_has_actual_content_field_and_valid_base64() {
+        let bytes = b"\x00\xFF\x10hello world";
+        let body = json_with_base64(
+            &[("__BASE64__", ""), ("encoding", "\"base64\"")],
+            "content",
+            bytes,
+        );
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(value["encoding"], "base64");
+        let encoded = value["content"].as_str().expect("content field present");
+        assert_eq!(BASE64.decode(encoded).unwrap(), bytes);
+        assert!(value.get("__BASE64__").is_none(), "placeholder must not leak");
+    }
+
+    #[test]
+    fn contents_body_has_all_fields() {
+        let body = json_with_base64(
+            &[
+                ("message", "\"add photo\""),
+                ("__BASE64__", ""),
+                ("branch", "\"main\""),
+                ("sha", "\"oldsha\""),
+            ],
+            "content",
+            b"PNG-BYTES",
+        );
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("valid JSON");
+        assert_eq!(value["message"], "add photo");
+        assert_eq!(value["branch"], "main");
+        assert_eq!(value["sha"], "oldsha");
+        assert_eq!(BASE64.decode(value["content"].as_str().unwrap()).unwrap(), b"PNG-BYTES");
+    }
+
+    #[test]
+    fn empty_content_is_valid() {
+        let body = json_with_base64(&[("__BASE64__", "")], "content", b"");
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["content"], "");
+    }
 }
