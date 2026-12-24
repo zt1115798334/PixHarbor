@@ -323,48 +323,65 @@ pub fn cache_stats(cache_root: &Path) -> (usize, u64) {
 
 /// Remove cached files older than `max_age`, then enforce a total size cap by
 /// deleting the oldest files first. Returns `(files removed, bytes freed)`.
-/// Runs on a background thread at startup to avoid blocking the UI.
+///
+/// Thumbnails (a few KB each) are managed SEPARATELY from full-size originals
+/// (20-30 MB each): keeping `thumbs/` intact means the remote gallery stays
+/// instant even when `original/` is cleaned to reclaim space — the UI only
+/// needs the thumbnail path to display a card, and re-downloads an original
+/// only when the user opens a full-size preview. Files modified within the
+/// last 10 minutes are never deleted so a concurrent download cannot lose
+/// its output mid-write.
 pub fn cleanup_cache(cache_root: &Path, max_age: std::time::Duration, max_bytes: u64) -> (usize, u64) {
     let root = expand_user(cache_root);
-    let mut entries: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
-    for sub in ["original", "thumbs"] {
-        let dir = root.join(sub);
-        if let Ok(read) = std::fs::read_dir(&dir) {
-            for entry in read.flatten() {
-                let Ok(meta) = entry.metadata() else { continue };
-                if !meta.is_file() { continue }
-                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                entries.push((modified, entry.path(), meta.len()));
-            }
-        }
-    }
     let now = std::time::SystemTime::now();
+    let active_cutoff = std::time::Duration::from_secs(10 * 60);
+    const THUMB_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
     let mut removed = 0usize;
     let mut freed = 0u64;
-    let mut keep: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
-    for (modified, path, size) in entries {
-        if now.duration_since(modified).map_or(false, |age| age > max_age) {
+
+    for (sub, cap) in [("original", max_bytes), ("thumbs", THUMB_MAX_BYTES)] {
+        let dir = root.join(sub);
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
+        for entry in read.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() { continue }
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            entries.push((modified, entry.path(), meta.len()));
+        }
+        let mut keep: Vec<(std::time::SystemTime, std::path::PathBuf, u64)> = Vec::new();
+        for (modified, path, size) in entries {
+            let recent = now.duration_since(modified).map_or(false, |age| age < active_cutoff);
+            let expired = now.duration_since(modified).map_or(false, |age| age > max_age);
+            if expired && !recent && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                freed += size;
+            } else {
+                keep.push((modified, path, size));
+            }
+        }
+        keep.sort_by_key(|(modified, _, _)| *modified);
+        let mut total: u64 = keep.iter().map(|(_, _, size)| *size).sum();
+        for (modified, path, size) in keep {
+            if total <= cap { break }
+            let recent = now.duration_since(modified).map_or(false, |age| age < active_cutoff);
+            if recent { continue }
             if std::fs::remove_file(&path).is_ok() {
                 removed += 1;
                 freed += size;
+                total = total.saturating_sub(size);
             }
-        } else {
-            keep.push((modified, path, size));
-        }
-    }
-    keep.sort_by_key(|(modified, _, _)| *modified);
-    let mut total: u64 = keep.iter().map(|(_, _, size)| *size).sum();
-    // Delete oldest first until under the cap.
-    for (_, path, size) in keep {
-        if total <= max_bytes { break }
-        if std::fs::remove_file(&path).is_ok() {
-            removed += 1;
-            freed += size;
-            total = total.saturating_sub(size);
         }
     }
     if removed > 0 {
-        log::info!("缓存清理完成：删除 {} 个文件，释放 {} 字节", removed, freed);
+        log::info!("缓存清理完成：删除 {} 个文件，释放 {} 字节（缩略图与原图分开管理）", removed, freed);
     }
     (removed, freed)
 }
+
+/// Current original-image cache cap (4 GB fits ~140 25 MB camera photos).
+/// Thumbnails use their own 100 MB cap inside `cleanup_cache`.
+pub const ORIGINAL_CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Cached thumbnails expire after 90 days unless over the 100 MB cap.
+pub const CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 3600);

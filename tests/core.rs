@@ -238,3 +238,43 @@ fn paint_contain_and_cover_fill_the_target_rect() {
         );
     }
 }
+
+/// Thumbnails are tiny (a few KB) and must survive cleanup even when the
+/// original-image cache is far over its cap — otherwise every launch forces
+/// re-downloading gigabytes of camera photos just to redraw the gallery.
+#[test]
+fn cleanup_preserves_thumbnails_when_originals_exceed_cap() {
+    let root = std::env::temp_dir().join(format!("pixharbor-cache-cleanup-{}", std::process::id()));
+    let thumbs = root.join("thumbs");
+    let originals = root.join("original");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&thumbs).unwrap();
+    std::fs::create_dir_all(&originals).unwrap();
+
+    let thumb = thumbs.join("t.jpg");
+    std::fs::write(&thumb, b"tiny-thumb").unwrap();
+    // 200 KB original with a 100 KB cap -> must be deleted.
+    std::fs::write(originals.join("big.bin"), vec![7u8; 200 * 1024]).unwrap();
+    // Backdate both by 1 hour so they are not protected by the active window.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&thumb).unwrap().set_modified(old).unwrap();
+    for entry in std::fs::read_dir(&originals).unwrap() {
+        std::fs::File::options()
+            .write(true)
+            .open(entry.unwrap().path())
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    let (removed, freed) = pixharbor::image_cache::cleanup_cache(
+        &root,
+        std::time::Duration::from_secs(90 * 24 * 3600),
+        100 * 1024,
+    );
+    assert_eq!(removed, 1);
+    assert_eq!(freed, 200 * 1024);
+    assert!(thumb.is_file(), "thumbnail must survive original-cache cleanup");
+    assert!(!originals.join("big.bin").exists(), "oversized original must be removed");
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -530,6 +530,12 @@ impl ImageNestApp {
                 AppEvent::RemoteDone { count, failed } => {
                     self.remote_loading = false;
                     self.busy = false;
+                    log::info!(
+                        "远程缩略图完成：{} 张，失败 {} 张，已加载纹理 {} 张",
+                        count,
+                        failed,
+                        self.remote_textures.len()
+                    );
                     self.set_status(format!(
                         "远程读取完成：{} 张图片；缩略图失败 {} 张",
                         count, failed
@@ -786,7 +792,12 @@ impl ImageNestApp {
                     texture,
                     MAX_TEXTURES,
                 );
+                log::debug!("远程缩略图已加载：{} -> {}（纹理数 {}）", path, thumbnail, self.remote_textures.len());
+            } else {
+                log::error!("远程缩略图文件无法解码：{} -> {}", path, thumbnail);
             }
+        } else if let Some(error) = &entry.error {
+            log::warn!("远程缩略图生成失败：{} -> {}", path, error);
         }
         let done = self.remote_cache.len();
         if done % 10 == 0 || done == self.remote_items.len() {
@@ -801,7 +812,7 @@ impl ImageNestApp {
                 String::new()
             };
             self.remote_loading_text = format!(
-                "正在生成缩略图 {}/{}{}……",
+                "正在下载原图并生成缩略图 {}/{}{}……",
                 done,
                 self.remote_items.len(),
                 detail

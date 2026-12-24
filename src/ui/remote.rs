@@ -441,18 +441,33 @@ impl ImageNestApp {
                 None,
                 1,
             );
-            match cached.get(&item.path).and_then(|entry| entry.original.clone()) {
-                Some(path) => tx.send(AppEvent::PreviewReady {
+            let original = cached
+                .get(&item.path)
+                .and_then(|entry| entry.original.clone())
+                .filter(|path| PathBuf::from(path).is_file());
+            if let Some(path) = original {
+                tx.send(AppEvent::PreviewReady {
                     name: item.name,
                     path: PathBuf::from(path),
+                });
+                return;
+            }
+            // The thumbnail cache may outlive a cleaned original; re-download
+            // that single file on demand instead of failing the preview.
+            let preview = (|| -> Result<PathBuf, String> {
+                let mut provider = crate::providers::create_provider(&input, &token)
+                    .map_err(|e| e.message)?;
+                let (content, _) = provider.get_file(&item.path).map_err(|e| e.message)?;
+                let (original, _) =
+                    crate::image_cache::save_remote_image(&content, &item.path, &cache_root)?;
+                Ok(original)
+            })();
+            match preview {
+                Ok(original) => tx.send(AppEvent::PreviewReady {
+                    name: item.name,
+                    path: original,
                 }),
-                None => {
-                    let message = cached
-                        .get(&item.path)
-                        .and_then(|entry| entry.error.clone())
-                        .unwrap_or_else(|| "图片缓存失败".to_string());
-                    tx.send(AppEvent::PreviewFailed { message });
-                }
+                Err(message) => tx.send(AppEvent::PreviewFailed { message }),
             }
         });
     }

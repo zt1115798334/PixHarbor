@@ -300,12 +300,16 @@ impl ImageNestApp {
             T::section_title(ui, "缓存管理", 18.0);
             let root = crate::config::app_cache_dir();
             let (count, bytes) = crate::image_cache::cache_stats(&root);
+            let (_, thumb_bytes) = crate::image_cache::cache_stats(&root.join("thumbs"));
+            let (_, original_bytes) = crate::image_cache::cache_stats(&root.join("original"));
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(format!(
-                        "预览缓存：{} 个文件，{}（自动保留 30 天 / 上限 500 MB）",
+                        "缓存：{} 个文件 / {}（缩略图 {}，原图 {}；自动保留 90 天，原图上限 4 GB，缩略图上限 100 MB 且优先保留）",
                         count,
-                        T::format_bytes(Some(bytes))
+                        T::format_bytes(Some(bytes)),
+                        T::format_bytes(Some(thumb_bytes)),
+                        T::format_bytes(Some(original_bytes))
                     ))
                     .size(12.0)
                     .color(T::TEXT_SECONDARY),
@@ -314,8 +318,8 @@ impl ImageNestApp {
             if T::secondary_button(ui, &format!("{} 立即清理缓存", Icon::DELETE)) {
                 let (removed, freed) = crate::image_cache::cleanup_cache(
                     &root,
-                    std::time::Duration::from_secs(30 * 24 * 3600),
-                    500 * 1024 * 1024,
+                    crate::image_cache::CACHE_MAX_AGE,
+                    crate::image_cache::ORIGINAL_CACHE_MAX_BYTES,
                 );
                 // Also drop in-memory textures so deleted previews are reloaded.
                 self.remote_textures.clear();
