@@ -44,7 +44,7 @@ pub const SPACE: f32 = 14.0;
 /// control on a row has the exact same size and vertical alignment.
 pub const CONTROL_HEIGHT: f32 = 38.0;
 /// Total height of a labeled field (label 11px + gap 4px + control 38px + bottom margin 2px).
-const FIELD_TOTAL_HEIGHT: f32 = 55.0;
+pub const FIELD_TOTAL_HEIGHT: f32 = 55.0;
 
 /// Exact 1:1 mapping of `gitnest/theme.py::Icon` to Material Symbols Rounded
 /// Filled (provided by `egui_material_icons`), the same icon family Flet uses.

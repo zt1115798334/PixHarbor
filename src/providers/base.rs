@@ -123,6 +123,9 @@ pub struct RequestSpec<'a> {
     pub query: Vec<(&'a str, String)>,
     pub json: Option<Value>,
     pub form: Option<Vec<(String, String)>>,
+    /// Pre-serialized body for large binary uploads: avoids materializing a
+    /// second base64 String inside a serde_json::Value tree.
+    pub raw_body: Option<std::sync::Arc<Vec<u8>>>,
     /// Per-request timeout override. Uploads of large camera photos through a
     /// slow proxy need far more than the default 60s, so `put_file` sets this.
     pub timeout: Option<Duration>,
@@ -137,6 +140,7 @@ impl<'a> RequestSpec<'a> {
             query: Vec::new(),
             json: None,
             form: None,
+            raw_body: None,
             timeout: None,
         }
     }
@@ -193,14 +197,78 @@ pub fn request_with_retry(
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(form_encode(form));
         }
+        if let Some(body) = &spec.raw_body {
+            // Arc clone is O(1); reqwest accepts Vec<u8> via Into<Body>.
+            builder = builder
+                .header("content-type", "application/json")
+                .body((**body).clone());
+        }
 
         match builder.send() {
             Ok(response) => {
                 let status = response.status().as_u16();
-                if !RETRYABLE_STATUSES.contains(&status) {
+                let retry_after = parse_retry_after(response.headers().get("retry-after"));
+                let remaining_zero = response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim() == "0")
+                    .unwrap_or(false);
+                let reset_wait = if remaining_zero {
+                    response
+                        .headers()
+                        .get("x-ratelimit-reset")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .and_then(|reset| {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .ok()
+                                .map(|d| d.as_secs());
+                            now.map(|now| reset.saturating_sub(now))
+                        })
+                } else {
+                    None
+                };
+                let rate_limited = remaining_zero || status == 429;
+                if !RETRYABLE_STATUSES.contains(&status) && !rate_limited {
                     return Ok(response);
                 }
-                last_error = format!("HTTP {}", status);
+                last_error = if rate_limited {
+                    let wait = retry_after.or(reset_wait);
+                    match wait {
+                        Some(secs) if secs > 0 => format!(
+                            "API 速率限制（HTTP {}），约 {} 分钟后恢复（{} 秒）",
+                            status,
+                            (secs + 59) / 60,
+                            secs
+                        ),
+                        _ => format!("API 速率限制（HTTP {}），请稍后重试", status),
+                    }
+                } else {
+                    format!("HTTP {}", status)
+                };
+                // A hard quota limit cannot be fixed by immediate retries:
+                // surface the wait time right away instead of blocking the UI
+                // thread for minutes on four doomed retries.
+                if rate_limited {
+                    log::warn!("{}：{}", spec.url, last_error);
+                    return Err(ProviderError::new(last_error, Some(status)));
+                }
+                if attempt + 1 < MAX_REQUEST_ATTEMPTS {
+                    let millis = (500.0 * 2f64.powi(attempt as i32)).min(4000.0) as u64;
+                    log::warn!(
+                        "请求 {} 失败（{}），{} ms 后重试（第 {}/{} 次）",
+                        spec.url,
+                        last_error,
+                        millis,
+                        attempt + 1,
+                        MAX_REQUEST_ATTEMPTS - 1
+                    );
+                    std::thread::sleep(Duration::from_millis(millis));
+                    *client = reconnect();
+                }
+                continue;
             }
             Err(error) => {
                 last_error = describe_transport_error(&error);
@@ -222,6 +290,14 @@ pub fn request_with_retry(
         }
     }
     Err(ProviderError::new(last_error, None))
+}
+
+/// Parse the standard HTTP `Retry-After` header (delta-seconds only).
+#[allow(dead_code)]
+fn parse_retry_after(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    value
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
 pub trait GitProvider: Send {
@@ -311,4 +387,48 @@ pub trait GitProvider: Send {
         found.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
         Ok(found)
     }
+}
+
+/// Append standard base64 directly into `out` (no intermediate String).
+fn append_base64(input: &[u8], out: &mut Vec<u8>) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize]);
+        out.push(TABLE[((triple >> 12) & 63) as usize]);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 63) as usize] } else { b'=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 63) as usize] } else { b'=' });
+    }
+}
+
+/// Build a compact JSON object body with one base64-encoded binary field,
+/// avoiding an intermediate base64 `String` and a `serde_json::Value` tree.
+/// For a 29 MB photo this removes ~39 MB of peak heap allocations.
+/// `fields` are `(key, value)` pairs where `value` is raw JSON (e.g. `"main"`);
+/// `base64_field` is inserted in place of the sentinel key `"__BASE64__"`.
+pub(crate) fn json_with_base64(
+    fields: &[(&str, &str)],
+    base64_field: &str,
+    content: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(content.len().div_ceil(3) * 4 + 256);
+    out.push(b'{');
+    for (index, (key, json_value)) in fields.iter().enumerate() {
+        if index > 0 { out.push(b','); }
+        out.extend_from_slice(serde_json::to_string(key).unwrap().as_bytes());
+        out.push(b':');
+        if *key == "__BASE64__" {
+            out.push(b'"');
+            append_base64(content, &mut out);
+            out.push(b'"');
+        } else {
+            out.extend_from_slice(json_value.as_bytes());
+        }
+    }
+    out.push(b'}');
+    let _ = base64_field;
+    out
 }

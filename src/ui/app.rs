@@ -1,7 +1,7 @@
 //! Main application state, navigation, event pump and shared helpers.
 //! Mirrors the `GitNestApp` class in `gitnest/app.py`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -22,6 +22,72 @@ use crate::theme::Icon;
 // Event types live in their own module now; re-exported for the sibling UI
 // modules that reach them through `super::app::...`.
 pub use crate::ui::events::{AppEvent, EventSink};
+
+/// Silent startup check for a newer GitHub Release. Never fails the app;
+/// returns `None` on any network/JSON/version error.
+pub fn check_latest_release() -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent(concat!("pixharbor/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .ok()?;
+    let response = client
+        .get("https://api.github.com/repos/zt1115798334/PixHarbor/releases/latest")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let data: serde_json::Value = response.json().ok()?;
+    let tag = data.get("tag_name")?.as_str()?.trim_start_matches('v').to_string();
+    let current = env!("CARGO_PKG_VERSION");
+    // Compare numeric dotted components, ignoring pre-release suffixes.
+    let parse = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|part| part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let latest_parts = parse(&tag);
+    let current_parts = parse(current);
+    let mut newer = false;
+    for i in 0..latest_parts.len().max(current_parts.len()) {
+        let l = latest_parts.get(i).copied().unwrap_or(0);
+        let c = current_parts.get(i).copied().unwrap_or(0);
+        if l > c { newer = true; break }
+        if l < c { break }
+    }
+    if newer { Some(format!("v{}", tag)) } else { None }
+}
+
+/// Keep at most this many decoded GPU thumbnails in memory per gallery
+/// (each ~200 KB, so ~60 MB ceiling instead of unbounded growth).
+const MAX_TEXTURES: usize = 300;
+
+/// Evict the oldest inserted texture handle when the cache is full. egui's
+/// TextureHandle is reference-counted, so dropping our copy frees the
+/// texture as soon as no widget is displaying it.
+fn insert_bounded_texture(
+    cache: &mut HashMap<String, egui::TextureHandle>,
+    order: &mut VecDeque<String>,
+    key: String,
+    texture: egui::TextureHandle,
+    max: usize,
+) {
+    if cache.contains_key(&key) {
+        cache.insert(key, texture);
+        return;
+    }
+    while cache.len() >= max {
+        if let Some(oldest) = order.pop_front() {
+            cache.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    order.push_back(key.clone());
+    cache.insert(key, texture);
+}
 
 pub struct QueueRow {
     pub path: String,
@@ -72,6 +138,7 @@ pub struct ImageNestApp {
     pub local_summary: String,
     pub local_thumbnails: HashMap<String, PathBuf>,
     pub local_textures: HashMap<String, egui::TextureHandle>,
+    pub local_texture_order: VecDeque<String>,
     pub local_states: HashMap<String, (String, String)>,
     pub local_generation: u64,
     pub local_preview_next: usize,
@@ -99,6 +166,7 @@ pub struct ImageNestApp {
     pub remote_items: Vec<RemoteFile>,
     pub remote_cache: HashMap<String, CacheEntry>,
     pub remote_textures: HashMap<String, egui::TextureHandle>,
+    pub remote_texture_order: VecDeque<String>,
     pub remote_card_states: HashMap<String, String>,
     pub remote_search: String,
     pub remote_type: String,
@@ -125,6 +193,8 @@ pub struct ImageNestApp {
     pub logs: Vec<LogRow>,
     pub preview_dialog: Option<(String, egui::TextureHandle)>,
     pub busy: bool,
+    /// Newest available release tag (from a silent startup check).
+    pub update_tag: Option<String>,
 
     pub event_tx: EventSink,
     event_rx: Receiver<AppEvent>,
@@ -166,6 +236,7 @@ impl ImageNestApp {
             local_summary: "尚未选择图片".to_string(),
             local_thumbnails: HashMap::new(),
             local_textures: HashMap::new(),
+            local_texture_order: VecDeque::new(),
             local_states: HashMap::new(),
             local_generation: 0,
             local_preview_next: 0,
@@ -190,6 +261,7 @@ impl ImageNestApp {
             remote_items: Vec::new(),
             remote_cache: HashMap::new(),
             remote_textures: HashMap::new(),
+            remote_texture_order: VecDeque::new(),
             remote_card_states: HashMap::new(),
             remote_search: String::new(),
             remote_type: "all".to_string(),
@@ -214,12 +286,25 @@ impl ImageNestApp {
             logs: Vec::new(),
             preview_dialog: None,
             busy: false,
-            event_tx: EventSink::new(tx),
+            update_tag: None,
+            event_tx: EventSink::new(tx.clone()),
             event_rx: rx,
         };
         app.restore_preferences();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::UpdateAvailable(check_latest_release()));
+        });
         app.refresh_repositories();
         app.refresh_tasks();
+        // Cache hygiene in the background: 30-day age / 500 MB cap.
+        let cache_root = crate::config::app_cache_dir();
+        std::thread::spawn(move || {
+            crate::image_cache::cleanup_cache(
+                &cache_root,
+                std::time::Duration::from_secs(30 * 24 * 3600),
+                500 * 1024 * 1024,
+            );
+        });
         if let Ok(path) = std::env::var("PIXHARBOR_TEST_IMAGE") {
             let path = PathBuf::from(path);
             if path.is_dir() {
@@ -302,6 +387,7 @@ impl ImageNestApp {
         self.remote_items.clear();
         self.remote_cache.clear();
         self.remote_textures.clear();
+        self.remote_texture_order.clear();
         self.remote_card_states.clear();
         self.remote_shown = 0;
         self.remote_gallery_loaded = false;
@@ -340,6 +426,7 @@ impl ImageNestApp {
         self.remote_items.clear();
         self.remote_cache.clear();
         self.remote_textures.clear();
+        self.remote_texture_order.clear();
         self.remote_card_states.clear();
         self.remote_shown = 0;
         self.remote_gallery_loaded = false;
@@ -417,6 +504,7 @@ impl ImageNestApp {
                 AppEvent::Status(text) => self.set_status(text),
                 AppEvent::RepoRefresh => self.refresh_repositories(),
                 AppEvent::RefreshTasks => self.refresh_tasks(),
+                AppEvent::UpdateAvailable(tag) => self.update_tag = tag,
                 AppEvent::Busy(value) => self.busy = value,
                 AppEvent::UploadProgress {
                     index,
@@ -675,6 +763,7 @@ impl ImageNestApp {
         self.remote_gallery_loaded = true;
         self.remote_cache.clear();
         self.remote_textures.clear();
+        self.remote_texture_order.clear();
         self.remote_shown = self.remote_page_size().min(count);
         self.remote_loading = true;
         self.remote_loading_text = if count == 0 {
@@ -690,7 +779,13 @@ impl ImageNestApp {
         self.remote_cache.insert(path.to_string(), entry.clone());
         if let Some(thumbnail) = entry.thumbnail {
             if let Some(texture) = load_texture(ctx, Path::new(&thumbnail)) {
-                self.remote_textures.insert(path.to_string(), texture);
+                insert_bounded_texture(
+                    &mut self.remote_textures,
+                    &mut self.remote_texture_order,
+                    path.to_string(),
+                    texture,
+                    MAX_TEXTURES,
+                );
             }
         }
         let done = self.remote_cache.len();
@@ -750,7 +845,13 @@ impl ImageNestApp {
         if let Some(thumbnail) = thumbnail {
             self.local_thumbnails.insert(key.clone(), thumbnail.clone());
             if let Some(texture) = load_texture(ctx, &thumbnail) {
-                self.local_textures.insert(key.clone(), texture);
+                insert_bounded_texture(
+                    &mut self.local_textures,
+                    &mut self.local_texture_order,
+                    key.clone(),
+                    texture,
+                    MAX_TEXTURES,
+                );
             }
         } else if let Some(error) = error {
             self.apply_local_state(&key, "failed", &format!("预览失败：{}", error));

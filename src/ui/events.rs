@@ -89,6 +89,8 @@ pub enum AppEvent {
         generation: u64,
         shown: usize,
     },
+    /// A newer GitHub Release exists; `None` means the check failed silently.
+    UpdateAvailable(Option<String>),
     Busy(bool),
     RefreshTasks,
 }

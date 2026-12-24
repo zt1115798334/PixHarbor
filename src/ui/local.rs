@@ -337,21 +337,35 @@ impl ImageNestApp {
                 ui.checkbox(&mut self.confirm_overwrite, "我确认覆盖远程同路径图片");
             }
             ui.add_space(8.0);
-            let mut proxy = self.proxy_url.clone();
-            T::field(
-                ui,
-                "网络代理（可选）",
-                &mut proxy,
-                300.0,
-                false,
-                "如 http://127.0.0.1:7890，留空跟随系统代理；修改后立即生效",
-            );
-            if proxy != self.proxy_url {
-                self.proxy_url = proxy;
-                let _ = database::set_setting("proxy_url", self.proxy_url.trim());
-                crate::providers::base::set_app_proxy(Some(self.proxy_url.clone()));
-                log::info!("网络代理设置已更新：{}", if self.proxy_url.trim().is_empty() { "跟随系统" } else { self.proxy_url.trim() });
-            }
+            ui.allocate_ui(egui::vec2(300.0, T::FIELD_TOTAL_HEIGHT), |ui| {
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("网络代理（可选）").size(11.0).color(T::TEXT_SECONDARY),
+                        ),
+                    );
+                    let response = ui.add_sized(
+                        egui::Vec2::new(300.0, T::CONTROL_HEIGHT),
+                        egui::TextEdit::singleline(&mut self.proxy_url)
+                            .hint_text("如 http://127.0.0.1:7890，留空跟随系统代理；回车或失焦生效")
+                            .margin(egui::Margin::symmetric(10.0, 8.0))
+                            .desired_width(300.0),
+                    );
+                    // Commit only on Enter or focus loss — never on each keystroke.
+                    if response.lost_focus() {
+                        let _ = database::set_setting("proxy_url", self.proxy_url.trim());
+                        crate::providers::base::set_app_proxy(Some(self.proxy_url.clone()));
+                        log::info!(
+                            "网络代理设置已更新：{}",
+                            if self.proxy_url.trim().is_empty() {
+                                "跟随系统"
+                            } else {
+                                self.proxy_url.trim()
+                            }
+                        );
+                    }
+                });
+            });
         });
     }
 

@@ -574,7 +574,7 @@ fn batch_upload_creates_a_single_commit() {
 #[test]
 fn batch_upload_retries_on_concurrent_ref_conflict() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let (base, blobs, trees, commits) = spawn_gitdata_mock(1);
+    let (base, blobs, _trees, commits) = spawn_gitdata_mock(1);
     std::env::set_var("PIXHARBOR_GITHUB_API", &base);
 
     let root = std::env::temp_dir().join(format!("pixharbor-batch-409-{}", std::process::id()));
@@ -611,5 +611,65 @@ fn batch_upload_retries_on_concurrent_ref_conflict() {
     // two trees/commits/PATCHes were attempted; the orphaned first commit is
     // an unreferenced git object and harmless.
     assert_eq!(commits.load(Ordering::SeqCst), 2, "chain retried once after the ref conflict");
+    std::env::remove_var("PIXHARBOR_GITHUB_API");
+}
+
+/// GitHub returns 403 with X-RateLimit-Remaining: 0 and X-RateLimit-Reset
+/// when the API quota is exhausted. The provider must surface an actionable
+/// Chinese message with the wait time instead of a raw JSON error.
+#[test]
+fn rate_limit_reports_wait_time() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = match stream {
+                Ok(stream) => stream,
+                Err(_) => continue,
+            };
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let payload = r#"{"message":"API rate limit exceeded"}"#;
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs()
+                        + 600,
+                    payload.len(),
+                    payload
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    std::env::set_var("PIXHARBOR_GITHUB_API", &base);
+    let repo = RepositoryInput {
+        name: "test".into(),
+        platform: "github".into(),
+        owner: "acme".into(),
+        repo: "pics".into(),
+        branch: "main".into(),
+        base_path: "images".into(),
+    };
+    let mut provider = pixharbor::providers::create_provider(&repo, "token").unwrap();
+    let error = provider.list_path("images").unwrap_err();
+    assert!(error.message.contains("速率限制"), "{}", error.message);
+    assert!(error.message.contains("分钟"), "{}", error.message);
     std::env::remove_var("PIXHARBOR_GITHUB_API");
 }

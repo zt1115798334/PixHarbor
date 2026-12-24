@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use reqwest::blocking::{Client, Response};
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::base::{
     new_client, py_quote, request_with_retry, GitProvider, ProviderError, RemoteFile, RequestSpec,
@@ -462,16 +462,18 @@ impl GitProvider for GitHubProvider {
         message: &str,
         sha: Option<&str>,
     ) -> Result<Value, ProviderError> {
-        let mut payload = json!({
-            "message": message,
-            "content": BASE64.encode(content),
-        });
+        let mut fields: Vec<(&str, String)> = vec![
+            ("message", serde_json::to_string(message).unwrap()),
+            ("__BASE64__", String::new()),
+        ];
         if !self.branch.is_empty() {
-            payload["branch"] = json!(self.branch);
+            fields.push(("branch", serde_json::to_string(&self.branch).unwrap()));
         }
         if let Some(sha) = sha {
-            payload["sha"] = json!(sha);
+            fields.push(("sha", serde_json::to_string(sha).unwrap()));
         }
+        let refs: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let body = super::base::json_with_base64(&refs, "content", content);
         let mut spec = RequestSpec::new(
             Method::PUT,
             format!(
@@ -482,7 +484,7 @@ impl GitProvider for GitHubProvider {
                 py_quote(path, true)
             ),
         );
-        spec.json = Some(payload);
+        spec.raw_body = Some(std::sync::Arc::new(body));
         // A 25 MB base64 body over a slow proxy link needs far more than the
         // default 60s; 15 minutes matches Python-style large uploads.
         spec.timeout = Some(std::time::Duration::from_secs(900));

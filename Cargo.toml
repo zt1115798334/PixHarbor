@@ -26,7 +26,7 @@ log = "0.4"
 
 # Local timestamps for the log file (Windows GetLocalTime; crate is cached)
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 # Encoding / hashing
 base64 = "0.22"

@@ -207,10 +207,11 @@ impl GitProvider for GiteeProvider {
 
     fn create_blob(&mut self, content: &[u8]) -> Result<String, ProviderError> {
         self.ensure_branch()?;
-        let body = serde_json::json!({
-            "content": BASE64.encode(content),
-            "encoding": "base64",
-        });
+        let body = super::base::json_with_base64(
+            &[("__BASE64__", ""), ("encoding", "\"base64\"")],
+            "content",
+            content,
+        );
         let data = self
             .request({
                 let mut spec = RequestSpec::new(
@@ -222,7 +223,7 @@ impl GitProvider for GiteeProvider {
                         py_quote(&self.repo, false)
                     ),
                 );
-                spec.json = Some(body);
+                spec.raw_body = Some(std::sync::Arc::new(body));
                 spec
             })?
             .json::<Value>()

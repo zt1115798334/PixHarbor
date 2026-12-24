@@ -299,3 +299,72 @@ pub fn create_local_thumbnail(path: &Path, cache_root: &Path) -> Result<PathBuf,
         .map_err(|e| format!("无法生成图片缩略图：{}（{}）", source_path.display(), e))?;
     Ok(thumbnail)
 }
+
+/// Summary of the on-disk preview cache: `(file count, total bytes)`.
+pub fn cache_stats(cache_root: &Path) -> (usize, u64) {
+    let root = expand_user(cache_root);
+    let mut count = 0;
+    let mut bytes = 0u64;
+    for sub in ["original", "thumbs"] {
+        let dir = root.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        count += 1;
+                        bytes += meta.len();
+                    }
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+/// Remove cached files older than `max_age`, then enforce a total size cap by
+/// deleting the oldest files first. Returns `(files removed, bytes freed)`.
+/// Runs on a background thread at startup to avoid blocking the UI.
+pub fn cleanup_cache(cache_root: &Path, max_age: std::time::Duration, max_bytes: u64) -> (usize, u64) {
+    let root = expand_user(cache_root);
+    let mut entries: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    for sub in ["original", "thumbs"] {
+        let dir = root.join(sub);
+        if let Ok(read) = std::fs::read_dir(&dir) {
+            for entry in read.flatten() {
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() { continue }
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((modified, entry.path(), meta.len()));
+            }
+        }
+    }
+    let now = std::time::SystemTime::now();
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let mut keep: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
+    for (modified, path, size) in entries {
+        if now.duration_since(modified).map_or(false, |age| age > max_age) {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+                freed += size;
+            }
+        } else {
+            keep.push((modified, path, size));
+        }
+    }
+    keep.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = keep.iter().map(|(_, _, size)| *size).sum();
+    // Delete oldest first until under the cap.
+    for (_, path, size) in keep {
+        if total <= max_bytes { break }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            freed += size;
+            total = total.saturating_sub(size);
+        }
+    }
+    if removed > 0 {
+        log::info!("缓存清理完成：删除 {} 个文件，释放 {} 字节", removed, freed);
+    }
+    (removed, freed)
+}

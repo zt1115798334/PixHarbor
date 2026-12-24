@@ -96,6 +96,7 @@ impl ImageNestApp {
             }
         });
         self.account_card_ui(ui);
+        self.cache_card_ui(ui);
         T::card_styled(
             ui,
             22.0,
@@ -288,6 +289,45 @@ impl ImageNestApp {
                     );
                     ui.separator();
                 }
+            }
+        });
+    }
+
+    // ---------- 缓存管理 ----------
+
+    fn cache_card_ui(&mut self, ui: &mut Ui) {
+        T::card(ui, |ui| {
+            T::section_title(ui, "缓存管理", 18.0);
+            let root = crate::config::app_cache_dir();
+            let (count, bytes) = crate::image_cache::cache_stats(&root);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "预览缓存：{} 个文件，{}（自动保留 30 天 / 上限 500 MB）",
+                        count,
+                        T::format_bytes(Some(bytes))
+                    ))
+                    .size(12.0)
+                    .color(T::TEXT_SECONDARY),
+                ),
+            );
+            if T::secondary_button(ui, &format!("{} 立即清理缓存", Icon::DELETE)) {
+                let (removed, freed) = crate::image_cache::cleanup_cache(
+                    &root,
+                    std::time::Duration::from_secs(30 * 24 * 3600),
+                    500 * 1024 * 1024,
+                );
+                // Also drop in-memory textures so deleted previews are reloaded.
+                self.remote_textures.clear();
+                self.remote_texture_order.clear();
+                self.local_thumbnails.clear();
+                self.local_textures.clear();
+                self.local_texture_order.clear();
+                self.set_status(format!(
+                    "缓存已清理：删除 {} 个文件，释放 {}",
+                    removed,
+                    T::format_bytes(Some(freed))
+                ));
             }
         });
     }
